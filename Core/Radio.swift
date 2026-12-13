@@ -64,19 +64,22 @@ final class AirspySource: RadioSource {
 
     /// Where it was tuned last, to go back there after an interruption.
     private var hz: Double?
+    private var astray = false
 
-    /// A loose plug or a tired hub can make the receiver vanish for half a second. That shouldn't end a satellite's pass.
-    private func reconnect() -> Bool {
-        if let device { airspyhf_stop(device); airspyhf_close(device) }
-        device = nil
-        let limit = Date(timeIntervalSinceNow: 8)
-        while Date() < limit {
+    /// A loose plug or a tired hub can make the receiver vanish for half a second, often several times in a row. That
+    /// shouldn't end a satellite's pass, so this goes on until samples arrive again.
+    private func reconnect() -> IQ? {
+        let limit = Date(timeIntervalSinceNow: 30)
+        while Date() < limit, lock.withLock({ alive }) {
+            if let device { airspyhf_stop(device); airspyhf_close(device) }
+            device = nil
             Thread.sleep(forTimeInterval: 0.25)
             guard Self.isConnected, open() else { continue }
+            astray = false
             if let hz { tune(hz) }
-            return true
+            if !astray, let x = take(within: 1) { return x }
         }
-        return false
+        return nil
     }
 
     private func receive(_ p: UnsafeMutablePointer<airspyhf_complex_float_t>, _ n: Int) {
@@ -90,7 +93,8 @@ final class AirspySource: RadioSource {
     func tune(_ hz: Double) {
         guard Self.covers(hz) else { return }
         self.hz = hz
-        airspyhf_set_freq(device, UInt32(hz))
+        // If that fails twice, reading would go on at the old frequency, so start afresh.
+        astray = airspyhf_set_freq(device, UInt32(hz)) != 0 && airspyhf_set_freq(device, UInt32(hz)) != 0
         // Measured: the level settles 28 ms after the call, including data already on its way.
         drop(seconds: 0.05)
     }
@@ -101,9 +105,9 @@ final class AirspySource: RadioSource {
     }
 
     func read() -> IQ? {
-        if let x = take(within: 1) { return x }
+        if !astray, let x = take(within: 1) { return x }
         guard lock.withLock({ alive }) else { return nil }
-        if reconnect(), let x = take(within: 2) { return x }
+        if let x = reconnect() { return x }
         lock.withLock { alive = false }
         return nil
     }

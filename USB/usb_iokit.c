@@ -270,23 +270,22 @@ int libusb_clear_halt(libusb_device_handle *h, unsigned char endpoint) {
     return p ? map_error((*h->interface)->ClearPipeStallBothEnds(h->interface, p)) : ERR_NOT_FOUND;
 }
 
+int libusb_submit_transfer(struct libusb_transfer *t);
 struct libusb_transfer *libusb_alloc_transfer(int iso) { (void)iso; return calloc(1, sizeof(struct libusb_transfer)); }
 void libusb_free_transfer(struct libusb_transfer *t) { free(t); }
 
+// libairspyhf never hears of a transfer that failed. It would take itself for stopped, so airspyhf_stop would no longer
+// end its threads, and one of them would still be waiting in memory that airspyhf_close gives back. When the next
+// device gets the same memory, two threads take turns with the same samples and repeat old ones for ever. This way the
+// samples just stop coming, which the app notices, and stopping works as usual.
 static void completed(void *context, IOReturn result, void *bytes) {
     struct libusb_transfer *t = context;
     atomic_fetch_sub(&outstanding, 1);
-    if (atomic_load(&discarding)) return;
+    if (atomic_load(&discarding) || atomic_load(&aborting)) return;
+    if (result != kIOReturnSuccess) return;
     t->actual_length = (int)(uintptr_t)bytes;
-    switch (result) {
-        case kIOReturnSuccess: case kIOReturnUnderrun: t->status = XFER_COMPLETED; break;
-        case kIOReturnAborted: t->status = XFER_CANCELLED; break;
-        case kIOUSBPipeStalled: t->status = XFER_STALL; break;
-        case kIOReturnOverrun: t->status = XFER_OVERFLOW; break;
-        case kIOUSBTransactionTimeout: t->status = XFER_TIMED_OUT; break;
-        case kIOReturnNoDevice: case kIOReturnNotOpen: case kIOReturnNotResponding: t->status = XFER_NO_DEVICE; break;
-        default: t->status = XFER_ERROR;
-    }
+    if (t->actual_length != t->length) { libusb_submit_transfer(t); return; }   // a short one is no use to the library
+    t->status = XFER_COMPLETED;
     t->callback(t);
 }
 
@@ -302,9 +301,9 @@ static kern_return_t receive(mach_port_t port, mach_msg_timeout_t ms) {
 
 int libusb_submit_transfer(struct libusb_transfer *t) {
     libusb_device_handle *h = t->dev_handle;
-    if (!h->interface) return ERR_NOT_FOUND;
-    UInt8 p = pipe_for(h, t->endpoint);
-    if (!p || !(t->endpoint & 0x80)) return ERR_NOT_FOUND;
+    if (!(t->endpoint & 0x80)) return ERR_PARAM;
+    UInt8 p = h->interface ? pipe_for(h, t->endpoint) : 0;
+    if (!p) return OK;   // the device has just gone; see `completed`
     if (atomic_load(&aborting)) {   // first submit after a stop
         atomic_store(&discarding, true);
         while (atomic_load(&outstanding) > 0 && receive(h->port, 200) == MACH_MSG_SUCCESS) {}
@@ -315,7 +314,7 @@ int libusb_submit_transfer(struct libusb_transfer *t) {
     atomic_fetch_add(&outstanding, 1);
     IOReturn r = (*h->interface)->ReadPipeAsync(h->interface, p, t->buffer, (UInt32)t->length, completed, t);
     if (r != kIOReturnSuccess) atomic_fetch_sub(&outstanding, 1);
-    return map_error(r);
+    return OK;   // see `completed`
 }
 
 // Aborting a pipe cancels everything queued on it. libairspyhf only ever cancels all of them.
@@ -334,7 +333,8 @@ int libusb_handle_events_timeout_completed(libusb_context *ctx, struct timeval *
     mach_msg_timeout_t ms = tv ? (mach_msg_timeout_t)(tv->tv_sec * 1000 + tv->tv_usec / 1000) : 1000;
     if (!h || h->port == MACH_PORT_NULL) { usleep(1000 * (ms < 10 ? ms : 10)); return OK; }
     kern_return_t r = receive(h->port, ms);
-    return r == MACH_MSG_SUCCESS || r == MACH_RCV_TIMED_OUT ? OK : ERR_IO;
+    if (r != MACH_MSG_SUCCESS && r != MACH_RCV_TIMED_OUT) usleep(10000);
+    return OK;   // see `completed`
 }
 
 int airspy_is_plugged_in(void) {
