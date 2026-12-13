@@ -21,7 +21,7 @@ struct SettingsView: View {
             }
             Section("Weather satellites") {
                 Toggle("Receive their pictures when they pass", isOn: $model.watchesSatellites)
-                Text("It looks for them every 40 seconds. During a pass, up to a quarter of an hour, nothing else is received.").font(.callout).foregroundStyle(.secondary)
+                Text("It looks for them every 40 seconds. During a pass, up to a quarter of an hour, nothing else is received, and one processor core is kept busy: an idle Mac can make noise on the satellites' frequency.").font(.callout).foregroundStyle(.secondary)
             }
             Section("Sound") {
                 Picker("Noise filter", selection: $model.filtering) { ForEach(AppModel.Filtering.allCases) { Text($0.rawValue).tag($0) } }

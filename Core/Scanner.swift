@@ -312,6 +312,7 @@ final class Scanner {
 
     private var satelliteDue = Date.distantPast, satelliteRests: [Double: Date] = [:], wantsSatellites = true
     private let wide = Spectrum(16_384)
+    private let busyCore = BusyCore()
     func watchSatellites(_ on: Bool) { lock.withLock { wantsSatellites = on } }
 
     /// Half a second every 40 s: is one of them above the horizon? They pass a few times a day, for ten minutes or so.
@@ -319,8 +320,11 @@ final class Scanner {
         let now = Date()
         guard now > satelliteDue, !interrupted, lock.withLock({ wantsSatellites }) else { return true }
         satelliteDue = now.addingTimeInterval(40)
+        busyCore.on = source is AirspySource
+        defer { busyCore.on = false }
         for hz in BandPlan.weatherSatellites where now > satelliteRests[hz] ?? .distantPast {
             source.tune(hz + 150_000)
+            guard collect(blocks: 20) != nil else { return false }     // until the Mac's own noise is gone
             let d = Demodulator(mode: .lrpt, offset: -150_000)
             var before: Double?
             while true {
@@ -651,6 +655,8 @@ final class Scanner {
         if !AirspySource.covers(centre + 300_000) { centre = hz - 100_000 }
         callbacks.activity(.listening(hz), nil)
         source.tune(centre)
+        busyCore.on = mode == .lrpt && source is AirspySource && BusyCore.pluggedIn
+        defer { busyCore.on = false }
         guard let first = collect(blocks: 10) else { return false }
         var spectrum = fft.power(first)
         examine(spectrum, at: centre)

@@ -96,3 +96,16 @@ final class WeatherTests: XCTestCase {
         XCTAssertFalse(WeatherSatellite.fliesNorth(at(9), calendar: utc))
     }
 }
+
+final class BusyCoreTests: XCTestCase {
+    func testKeepsACoreBusyOnlyWhileOn() {
+        func used(_ seconds: Double) -> Double { let a = clock(); Thread.sleep(forTimeInterval: seconds); return Double(clock() - a) / Double(CLOCKS_PER_SEC) }
+        let core = BusyCore()
+        core.on = true
+        XCTAssertGreaterThan(used(0.5), 0.1)
+        core.on = false
+        XCTAssertFalse(core.on)
+        _ = used(0.1)
+        XCTAssertLessThan(used(0.5), 0.1)
+    }
+}
