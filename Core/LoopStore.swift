@@ -68,19 +68,26 @@ final class LoopTap {
     private var hang = 0
     private(set) var open = false
     let rds: RDS?
+    let decoders: [Decoder]
+    /// Told about everything that is kept, before it is turned into whole numbers.
+    var hears: ([Float]) -> Void = { _ in }
     /// Longer than a loop's visit, so that slow identifiers fit in.
     private var listened: [Float] = []
+    /// What a beacon calls itself, and how much had been heard when it was last looked for.
+    private var name: String?, named = 0
 
-    init(_ signal: Signal, centre: Double) {
+    init(_ signal: Signal, centre: Double, decoders: [Decoder] = []) {
         self.signal = signal
+        self.decoders = decoders
         demodulator = Demodulator(mode: signal.mode, offset: signal.hz - centre)
         rds = signal.mode == .wfm ? RDS() : nil
     }
 
     /// `noise` is the power one hertz of empty spectrum carries.
-    func process(_ x: IQ, noise: Float) -> [Float] {
+    func process(_ x: IQ, noise: Float, at time: Date = Date()) -> [Float] {
         let y = demodulator.process(x)
         rds?.process(demodulator.multiplex)
+        for d in decoders { d.process(demodulator, at: time) }
         let quiet = noise * Float(signal.mode == .wfm ? 190_000 : signal.mode.width)
         let always = signal.mode == .wfm || signal.mode == .usb && signal.category == .digital || signal.mode == .cw
         hang = demodulator.power > quiet * 3 ? 50 : max(0, hang - 1)   // stays open half a second after speech
@@ -90,12 +97,13 @@ final class LoopTap {
             let small = reduce(y)
             if mayBeMorse {
                 listened += small
-                if listened.count > Int(LoopStore.rate * 40) { listened.removeFirst(listened.count - Int(LoopStore.rate * 30)) }
+                let most = signal.mode == .cw ? 40.0 : 75       // a beacon's name is read from several rounds
+                if listened.count > Int(LoopStore.rate * most) { listened.removeFirst(listened.count - Int(LoopStore.rate * (most - 10))) }
             }
             guard open else { return y }
+            hears(small)
             samples.append(contentsOf: small.map { Int16(max(-1, min(1, $0)) * 32_000) })
-            let most = Int(LoopStore.length * LoopStore.rate)
-            if samples.count > most * 2 { samples.removeFirst(samples.count - most) }
+            if samples.count > Int(600 * LoopStore.rate) { samples.removeFirst(samples.count - Int(540 * LoopStore.rate)) }
         }
         return y
     }
@@ -106,10 +114,15 @@ final class LoopTap {
         guard !listened.isEmpty else { return (nil, nil) }
         if signal.mode == .cw { return (nil, Morse.read(listened, tones: 450...950)?.text) }
         // Beacons repeat two or three letters, keyed at 1020 Hz, or 400 Hz on some older ones.
-        let words = Morse.read(listened, tones: 980...1_060)?.whole ?? Morse.read(listened, tones: 380...420)?.whole ?? []
-        let calls = Dictionary(grouping: words.filter { (1...4).contains($0.count) }, by: { $0 })
-        return (calls.max { $0.value.count < $1.value.count }?.key, nil)
+        if listened.count > named + Int(LoopStore.rate * 3) || listened.count < named {
+            named = listened.count
+            name = Morse.name(listened, tones: 980...1_060) ?? Morse.name(listened, tones: 380...420) ?? name
+        }
+        return (name, nil)
     }
+
+    /// A short silence, where a longer one was left out.
+    func pause(_ seconds: Double) { samples += [Int16](repeating: 0, count: Int(seconds * LoopStore.rate)) }
 
     func take() -> [Int16] { defer { samples = [] }; return samples }
     var seconds: Double { Double(samples.count) / LoopStore.rate }

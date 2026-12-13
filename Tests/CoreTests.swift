@@ -71,6 +71,19 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(decode(113_400_000, seconds: 25).station, "DMO")
     }
 
+    /// As heard from a real beacon: clicks every half second, as strong as the Morse tone, used to count as dots.
+    func testBeaconNameIsReadThroughClicks() {
+        let round = 24_000 * 15 / 2, keys = Morse.keying("DMO"), dot = 2_400
+        let clicks = (0..<118).map { $0 * 12_100 + .random(in: 0..<900) }
+        var x = (0..<round * 8).map { i -> Float in
+            let k = (i % round) / dot
+            return (k < keys.count && keys[k] ? Float(0.3 * sin(2 * .pi * 1_020 * Double(i) / 24_000)) : 0) + .random(in: -0.02...0.02)
+        }
+        for c in clicks { for i in c..<min(c + .random(in: 20...120), x.count) { x[i] += (i - c) % 24 < 12 ? 6 : -6 } }
+        XCTAssertEqual(Morse.name(x, tones: 980...1_060), "DMO")
+        XCTAssertNil(Morse.name(x.map { _ in .random(in: -1...1) }, tones: 980...1_060))
+    }
+
     /// Noise, a steady tone, speech-like pulsing: none of it may turn into text.
     func testNothingIsReadWhereThereIsNoMorse() {
         for seed in 0..<40 {
@@ -159,6 +172,9 @@ final class CoreTests: XCTestCase {
     private func detect(_ centre: Double) -> [Detection] {
         let radio = DemoSource(realtime: false)
         radio.tune(centre)
+        return detect(centre, radio)
+    }
+    private func detect(_ centre: Double, _ radio: DemoSource) -> [Detection] {
         var x = IQ()
         for _ in 0..<20 { let b = radio.read()!; x.re += b.re; x.im += b.im }
         return Detector(spectrum: Spectrum().power(x), centre: centre).find()
@@ -167,7 +183,11 @@ final class CoreTests: XCTestCase {
     func testDetectorFindsEachStationOnceAtItsFrequency() {
         for s in DemoSource.stations {
             let centre = Scanner.windows.min { abs($0 - s.hz) < abs($1 - s.hz) }!
-            let near = detect(centre).filter { abs($0.hz - s.hz) < (s.mode == .wfm ? 60_000 : 3_000) }
+            let radio = DemoSource(realtime: false)
+            radio.tune(centre)
+            var near: [Detection] = []
+            // Digital stations pause between messages.
+            for _ in 0..<(s.data == nil ? 1 : 100) where near.isEmpty { near = detect(centre, radio).filter { abs($0.hz - s.hz) < (s.mode == .wfm ? 60_000 : 3_000) } }
             XCTAssertEqual(near.count, 1, "\(s.hz): \(near.map(\.hz))")
             XCTAssertEqual(near.first?.hz ?? 0, s.hz, accuracy: s.mode == .usb || s.mode == .lsb ? 2_000 : s.mode == .cw ? 30 : 1, "\(s.hz)")
         }
@@ -201,8 +221,9 @@ final class CoreTests: XCTestCase {
     }
 
     func testWindowsCoverEverythingTheAirspyCanHear() {
-        for w in Scanner.windows { XCTAssertTrue(AirspySource.covers(w - 300_000) && AirspySource.covers(w + 300_000), "\(w)") }
-        for hz in stride(from: 100_000.0, to: 30_600_000, by: 50_000) { XCTAssertTrue(Scanner.windows.contains { abs($0 - hz) <= 300_000 }, "\(hz)") }
+        // The lowest window reaches down past zero, because the receiver can't be centred any lower.
+        for w in Scanner.windows.dropFirst() { XCTAssertTrue(AirspySource.covers(w - 300_000) && AirspySource.covers(w + 300_000), "\(w)") }
+        for hz in stride(from: 10_000.0, to: 30_600_000, by: 50_000) { XCTAssertTrue(Scanner.windows.contains { abs($0 - hz) <= 300_000 }, "\(hz)") }
         for hz in stride(from: 60_000_000.0, to: 259_600_000, by: 100_000) { XCTAssertTrue(Scanner.windows.contains { abs($0 - hz) <= 300_000 }, "\(hz)") }
     }
 

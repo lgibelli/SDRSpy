@@ -1,13 +1,20 @@
 import SwiftUI
 
+/// Closing the window doesn't end the recording. A click on the Dock icon opens it again.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { false }
+}
+
 @main
 struct AtlasApp: App {
+    @NSApplicationDelegateAdaptor private var delegate: AppDelegate
     @State private var model = AppModel()
     var body: some Scene {
         Window("Band Atlas", id: "main") {
             ContentView().environment(model).frame(minWidth: 900, minHeight: 620)
         }
-        .defaultSize(width: 1_200, height: 800)
+        .defaultSize(width: 1_280, height: 860)
+        .defaultLaunchBehavior(.presented)      // also when it was closed the last time
         .commands {
             CommandMenu("Receiver") {
                 Button(model.running ? "Stop Receiver" : "Start Receiver") { model.toggleReceiver() }.keyboardShortcut("r")
@@ -17,6 +24,7 @@ struct AtlasApp: App {
                 Button("Open Demo") { model.start(demo: true) }
             }
         }
+        Settings { SettingsView().environment(model) }
     }
 }
 

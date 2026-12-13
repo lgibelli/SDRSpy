@@ -2,8 +2,9 @@ import SwiftUI
 
 @MainActor @Observable
 final class AppModel {
-    enum Playing: Equatable { case live, loop }
-    enum Page: Hashable { case signals(Category?), sensors }
+    enum Playing: Hashable { case live, loop, recording(Recording.ID) }
+    enum Page: Hashable { case signals(Category?), sensors, chatter, recordings, library, messages, famous }
+    enum Filtering: String, CaseIterable, Identifiable { case automatic = "Automatic", on = "Always", off = "Off"; var id: String { rawValue } }
     enum Sort: String, CaseIterable { case strength = "Strength", frequency = "Frequency", recent = "Last heard" }
 
     private(set) var signals: [Signal] = []
@@ -20,9 +21,32 @@ final class AppModel {
     private(set) var playing: Playing?
 
     var page: Page? = .signals(nil) {
-        didSet { if oldValue == .sensors, page != .sensors { stopSensors() } }
+        didSet {
+            if oldValue == .sensors, page != .sensors { stopSensors() }
+            scanner?.prefer(digital: page == .messages || page == .signals(.digital))
+        }
     }
     var category: Category? { if case .signals(let c) = page { c } else { nil } }
+
+    // MARK: Decoded
+
+    /// Newest first.
+    private(set) var messages: [Message] = []
+    private(set) var picture: (signal: String, hz: Double, picture: Picture)?
+    private(set) var guidance: [String: Guidance] = [:]
+    /// The time a time signal sent, and how far this Mac's clock was ahead of it.
+    private(set) var clock: (time: Date, ahead: Double)?
+
+    // MARK: Recordings
+
+    private(set) var recordings: [Recording] = []
+    private(set) var channels: [Channel] = []
+    var plan = ChatterPlan() { didSet { if plan != oldValue { UserDefaults.standard.set(try? JSONEncoder().encode(plan), forKey: "plan"); scanner?.follow(plan) } } }
+    /// Days until recordings outside the library are deleted.
+    var keepDays = max(1, UserDefaults.standard.integer(forKey: "keepDays")) { didSet { UserDefaults.standard.set(keepDays, forKey: "keepDays"); store.days = keepDays; store.tidy() } }
+    var filtering = Filtering(rawValue: UserDefaults.standard.string(forKey: "filtering") ?? "") ?? .automatic { didSet { UserDefaults.standard.set(filtering.rawValue, forKey: "filtering"); applyFilter() } }
+    /// Off means: go on with the next recording. Loops of the last minute start with it on.
+    var repeats = true { didSet { speaker.repeats = repeats } }
 
     private(set) var sensors: [Sensor] = []
     private(set) var strangers: [Stranger] = []
@@ -40,11 +64,17 @@ final class AppModel {
     private var lastSave = Date()
     private let home = URL.applicationSupportDirectory.appending(path: "BandAtlas")
     private var loops: LoopStore
+    private var store: RecordingStore
+    private var savedChannels: URL { home.appending(path: "channels.json") }
     private var savedSignals: URL { home.appending(path: "signals.json") }
 
     init() {
         loops = LoopStore(folder: home.appending(path: "Loops"))
+        store = RecordingStore(folder: home)
+        if let data = UserDefaults.standard.data(forKey: "plan"), let p = try? JSONDecoder().decode(ChatterPlan.self, from: data) { plan = p }
         speaker.volume = volume
+        speaker.finished = { [unowned self] in MainActor.assumeIsolated { self.playNext() } }
+        Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { _ in MainActor.assumeIsolated { self.store.tidy() } }
         if CommandLine.arguments.contains("--demo") { start(demo: true) } else { start() }
         watchForReceiver()
         #if DEBUG
@@ -64,8 +94,16 @@ final class AppModel {
         }
         isDemo = demo
         loops = LoopStore(folder: demo ? URL.temporaryDirectory.appending(path: "DemoLoops") : home.appending(path: "Loops"))
+        let place = demo ? URL.temporaryDirectory.appending(path: "Demo") : home
+        if demo { try? FileManager.default.removeItem(at: place) }
+        store = RecordingStore(folder: place)
+        store.days = keepDays
         signals = demo ? [] : ((try? JSONDecoder().decode([Signal].self, from: Data(contentsOf: savedSignals))) ?? [])
             .filter { Date().timeIntervalSince($0.lastSeen) < 7 * 86_400 }
+        for i in signals.indices where signals[i].category == .beacon && signals[i].station?.count == 1 { signals[i].station = nil }   // misread by an earlier version
+        channels = demo ? [] : ((try? JSONDecoder().decode([Channel].self, from: Data(contentsOf: savedChannels))) ?? [])
+        recordings = store.recordings
+        messages = []; picture = nil; guidance = [:]; clock = nil
         loops.removeAll(except: Set(signals.map(\.id)))
         hf.clear(); vhf.clear()
         sensors = []; strangers = []
@@ -73,7 +111,9 @@ final class AppModel {
         let id = session, speaker = speaker
         // Everything from the scanner's thread is handed to the main thread, and ignored once a newer session began.
         func main(_ work: @escaping @MainActor () -> Void) { DispatchQueue.main.async { if id == self.session { work() } } }
-        scanner = Scanner(source: source, loops: loops, known: signals, callbacks: .init(
+        store.changed = { all in main { self.recordings = all } }
+        store.tidy()
+        scanner = Scanner(source: source, loops: loops, recordings: store, known: signals, channels: channels, plan: plan, callbacks: .init(
             activity: { a, p in main { self.activity = a; self.firstSweep = p; if case .stopped = a { self.ended() } } },
             signals: { s in main { self.received(s) } },
             strip: { c, s, f in
@@ -83,7 +123,9 @@ final class AppModel {
             waterfall: { c, s, f in main { self.waterfall.add(s, floor: f, centre: c) } },
             audio: { speaker.live($0) },
             level: { v, o in main { self.level = (v, o) } },
-            burst: { b in main { self.received(b) } }))
+            burst: { b in main { self.received(b) } },
+            decoded: { s, d in main { self.received(d, from: s) } },
+            channels: { c in main { self.channels = c } }))
         running = true
         scanner?.start()
     }
@@ -131,6 +173,7 @@ final class AppModel {
         guard !isDemo, !signals.isEmpty, let data = try? JSONEncoder().encode(signals) else { return }
         try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         try? data.write(to: savedSignals)
+        if let data = try? JSONEncoder().encode(channels) { try? data.write(to: savedChannels) }
     }
 
     // MARK: Listening
@@ -140,6 +183,7 @@ final class AppModel {
         current = s
         playing = .live
         waterfall.clear()
+        applyFilter()
         speaker.startLive()
         scanner?.listen(s.hz, s.mode)
     }
@@ -154,10 +198,103 @@ final class AppModel {
     }
 
     func playLoop(_ s: Signal) {
-        guard s.loop != nil, speaker.startLoop(loops.audio(s.id)) else { return }
+        repeats = true
+        guard s.loop != nil, speaker.play(loops.audio(s.id), repeats: true) else { return }
         scanner?.stopListening()     // the receiver goes on exploring while a recording plays
         current = s
         playing = .loop
+        applyFilter()
+    }
+
+    // MARK: Recordings
+
+    var playingRecording: Recording? { if case .recording(let id) = playing { recordings.first { $0.id == id } } else { nil } }
+    func file(_ r: Recording) -> URL { store.url(r) }
+
+    func play(_ r: Recording, repeats again: Bool = false) {
+        guard r.kind != .picture, speaker.play(store.url(r), repeats: again) else { return }
+        scanner?.stopListening()
+        repeats = again
+        playing = .recording(r.id)
+        mark([r], heard: true)
+        current = signals.first { $0.mode == r.mode && abs($0.hz - r.hz) < 50 }
+            ?? Signal(id: "manual", hz: r.hz, mode: r.mode, name: r.name, band: r.band, category: r.category, snr: r.snr, firstSeen: r.start, lastSeen: r.start)
+        applyFilter()
+    }
+    /// After one recording comes the one received next.
+    func playNext(_ step: Int = 1) {
+        guard let r = playingRecording else { return stopPlaying() }
+        let list = (page == .library ? library : page == .recordings ? everything : chatter).filter { $0.kind != .picture }
+        guard let i = list.firstIndex(where: { $0.id == r.id }), list.indices.contains(i - step) else { return stopPlaying() }
+        play(list[i - step])
+    }
+    /// The last minute changes all the time; this keeps it as it is now.
+    func saveLoop(_ s: Signal) {
+        guard let loop = s.loop, savedLoop(s) == nil else { return }
+        store.keep(loops.audio(s.id), as: Recording(kind: .visit, hz: s.hz, mode: s.mode, name: s.name, station: s.station, band: s.band, category: s.category,
+                                                    start: loop.recorded.addingTimeInterval(-loop.seconds), seconds: loop.seconds, snr: s.snr, text: s.text, heard: true))
+    }
+    func savedLoop(_ s: Signal) -> Recording? { s.loop.flatMap { l in recordings.first { $0.saved && $0.hz == s.hz && abs($0.start.addingTimeInterval($0.seconds).timeIntervalSince(l.recorded)) < 1 } } }
+    func mark(_ list: [Recording], heard: Bool) { store.mark(list, heard: heard) }
+    func save(_ r: Recording, _ on: Bool, note: String? = nil) { store.save(r, on, note: note) }
+    func delete(_ r: Recording) { if playing == .recording(r.id) { stopPlaying() }; store.delete([r]) }
+
+    func isHidden(_ hz: Double) -> Bool { plan.blocks(hz) || !plan.wants(hz) && constant.contains { abs($0.hz - hz) < ChatterPlan.width } }
+    /// Frequencies left out because they never stop.
+    var constant: [Channel] { channels.filter { $0.lastVoice != nil && $0.isConstant() }.sorted { $0.hz < $1.hz } }
+    var chatter: [Recording] {
+        let hidden = plan.blocked.map(\.hz) + constant.map(\.hz).filter { !plan.wants($0) }
+        return matching(recordings.filter { r in r.kind == .chatter && !hidden.contains { abs($0 - r.hz) < ChatterPlan.width } })
+    }
+    var everything: [Recording] { matching(recordings) }
+    var library: [Recording] { matching(recordings.filter(\.saved)) }
+    func recordings(of s: Signal) -> [Recording] { recordings.filter { $0.mode == s.mode && abs($0.hz - s.hz) < (s.mode == .usb || s.mode == .lsb ? 600 : 50) } }
+
+    private func matching(_ list: [Recording]) -> [Recording] {
+        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
+        return q.isEmpty ? list : list.filter { r in [r.name, r.station, r.band, r.note, r.text, megahertz(r.hz)].contains { $0?.lowercased().contains(q) == true } }
+    }
+
+    func block(_ hz: Double, _ name: String) { if !plan.blocks(hz) { plan.blocked.append(.init(hz: hz, name: name, since: Date())) }; plan.wanted.removeAll { abs($0 - hz) < ChatterPlan.width } }
+    func unblock(_ hz: Double) { plan.blocked.removeAll { abs($0.hz - hz) < ChatterPlan.width } }
+    func want(_ hz: Double) { if !plan.wants(hz) { plan.wanted.append(hz) } }
+    func sizes() -> (saved: Int, other: Int) { store.size() }
+    func showLibrary() { NSWorkspace.shared.activateFileViewerSelecting([store.libraryFolder]) }
+
+    // MARK: Voice filter
+
+    /// Broadcasters send music, which the filter would take for noise. Digital modes and Morse aren't speech at all.
+    var isFiltering: Bool {
+        guard let s = current else { return false }
+        switch filtering {
+        case .off: return false
+        case .on: return true
+        case .automatic: return [.am, .nfm, .usb, .lsb].contains(s.mode) && ![.radio, .digital, .beacon].contains(s.category)
+        }
+    }
+    private func applyFilter() { speaker.filtersVoice = isFiltering }
+
+    // MARK: Decoded
+
+    private func received(_ d: Decoded, from s: Signal) {
+        switch d {
+        case .slot(_, let m): messages.insert(contentsOf: m.sorted { ($0.snr ?? 0) > ($1.snr ?? 0) }, at: 0)
+        case .message(let m): messages.insert(m, at: 0)
+        case .picture(let p):
+            picture = (s.id, s.hz, p)
+            if p.progress >= 1 {
+                store.add(Recording(id: p.id, kind: .picture, hz: s.hz, mode: s.mode, name: s.name.isEmpty ? "Picture" : s.name, band: s.band, category: s.category, start: Date(), seconds: 0, snr: s.snr, text: "Picture in \(p.mode) format"), picture: p)
+            }
+        case .guidance(let g): guidance[s.id] = g
+        case .clock(let t): clock = (t, Date().timeIntervalSince(t))
+        case .navy: break
+        }
+        if messages.count > 5_000 { messages.removeLast(messages.count - 5_000) }
+    }
+    /// Messages from around the frequency being listened to.
+    var currentMessages: [Message] {
+        guard let s = current else { return [] }
+        return messages.filter { $0.hz >= s.hz - 100 && $0.hz <= s.hz + (s.mode == .usb ? 3_100 : 100) }
     }
 
     func stopPlaying() {
@@ -167,7 +304,7 @@ final class AppModel {
         current = nil
     }
 
-    var loopProgress: Double { speaker.loopProgress ?? 0 }
+    var progress: Double { get { speaker.progress } set { speaker.progress = newValue } }
     func loopFile(_ s: Signal) -> URL { loops.audio(s.id) }
 
     // MARK: Sensors
@@ -258,7 +395,7 @@ struct Strip {
         var fresh: [Int: Float] = [:]
         for i in spectrum.indices {
             let offset = Double(i - spectrum.count / 2) * bin
-            guard abs(offset) <= Detector.usable else { continue }
+            guard abs(offset) <= Detector.usable, centre + offset > 0 else { continue }
             let c = min(Self.columns - 1, max(0, Int(fraction(centre + offset) * Double(Self.columns))))
             fresh[c] = max(fresh[c] ?? 0, spectrum[i])
         }
@@ -301,9 +438,4 @@ struct Waterfall {
     }
     /// Width of spectrum the picture shows.
     static let span = Rate.radio * Double(width * (4096 / width)) / 4096
-}
-
-func megahertz(_ hz: Double) -> String {
-    hz < 1e6 ? String(format: "%.1f kHz", hz / 1e3).replacingOccurrences(of: ".0 kHz", with: " kHz")
-        : String(format: hz > 87e6 && hz < 108.01e6 ? "%.1f MHz" : "%.4f MHz", hz / 1e6).replacingOccurrences(of: "0 MHz", with: " MHz")
 }

@@ -14,5 +14,5 @@ done
 outside=$(otool -L "$app/Contents/MacOS/BandAtlas" | tail -n +2 | awk '{print $1}' | grep -vE '^(/System/Library|/usr/lib)/' || true)
 [ -z "$outside" ] || fail "depends on libraries that are not part of macOS: $outside"
 
-for file in LICENSE THIRD-PARTY.txt; do [ -s "$app/Contents/Resources/$file" ] || fail "missing $file"; done
-echo "OK: sandboxed, USB only, no outside libraries, notices included"
+for file in LICENSE THIRD-PARTY.txt weights.bin; do [ -s "$app/Contents/Resources/$file" ] || fail "missing $file"; done
+echo "OK: sandboxed, USB only, no outside libraries, notices and noise filter included"

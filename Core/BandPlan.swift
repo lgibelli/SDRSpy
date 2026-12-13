@@ -40,6 +40,7 @@ struct Band {
 /// European (ITU Region 1) allocations. This says what is *usually* there, not what was identified.
 enum BandPlan {
     static let bands: [Band] = [
+        b(0.009, 0.06, "Very long wave", .other, .cw),
         b(0.06, 0.1485, "Below long wave", .other, .cw),
         b(0.1485, 0.2835, "Long wave", .radio, .am, 9_000),
         b(0.2835, 0.472, "Navigation beacon band", .beacon, .am),
@@ -112,16 +113,32 @@ enum BandPlan {
 
     static func band(at hz: Double) -> Band? { bands.first { $0.range.contains(hz) } }
 
-    struct Landmark { let hz: Double; let name: String; let category: Category; let mode: Mode; var width = 400.0 }
+    struct Landmark {
+        let hz: Double; let name: String; let category: Category; let mode: Mode; var width = 400.0
+        /// Down here power supplies make noise everywhere, so a name counts only after the signal has proved it.
+        var needsProof: Bool { hz < 100_000 }
+        var isNavy: Bool { name.hasPrefix("Submarine") }
+        /// Machines talking to machines.
+        var isData: Bool { category == .digital || ["ACARS", "AIS", "VDL2"].contains { name.contains($0) } }
+    }
 
-    private static func ft8(_ mhz: Double...) -> [Landmark] {
-        mhz.map { Landmark(hz: $0 * 1e6, name: "FT8", category: .digital, mode: .usb, width: 3_000) }
+    private static func digital(_ name: String, _ mode: Mode, _ mhz: Double...) -> [Landmark] {
+        mhz.map { Landmark(hz: $0 * 1e6, name: name, category: .digital, mode: mode, width: 3_000) }
     }
 
     /// Frequencies with one well-known use.
     static let landmarks: [Landmark] =
-        ft8(1.840, 3.573, 5.357, 7.074, 10.136, 14.074, 18.100, 21.074, 24.915, 28.074, 144.174) + [
-            .init(hz: 77_500, name: "DCF77 time signal", category: .beacon, mode: .cw),
+        // Navies talk to submarines down here, because only very long waves reach into the sea.
+        [(16.4, "Norway, JXN"), (18.1, "Russia, RDL"), (18.3, "France, HWU"), (19.58, "England, GQD"), (20.27, "Italy, ICV"), (20.9, "France, FTA"), (21.75, "France, HWU"),
+         (22.1, "England, GVT"), (23.4, "Germany, DHO38"), (24.0, "USA, NAA"), (26.7, "Turkey, TBB")].map {
+            Landmark(hz: $0.0 * 1e3, name: "Submarine radio, \($0.1)", category: .other, mode: .cw, width: 120)
+        } +
+        digital("FT8", .usb, 1.840, 3.573, 5.357, 7.074, 10.136, 14.074, 18.100, 21.074, 24.915, 28.074, 144.174)
+        + digital("FT4", .usb, 10.140, 14.080, 18.104, 21.140, 24.919, 28.180)
+        + digital("Pictures (SSTV)", .lsb, 3.735, 7.165) + digital("Pictures (SSTV)", .usb, 14.230, 21.340, 28.680) + [
+            .init(hz: 60_000, name: "MSF time signal, England", category: .beacon, mode: .cw, width: 150),
+            .init(hz: 77_500, name: "DCF77 time signal, Frankfurt", category: .beacon, mode: .cw, width: 200),
+            .init(hz: 17_200, name: "SAQ Grimeton, Sweden", category: .beacon, mode: .cw, width: 100),
             .init(hz: 4_996_000, name: "RWM time signal, Moscow", category: .beacon, mode: .cw),
             .init(hz: 5_000_000, name: "Standard time and frequency", category: .beacon, mode: .am),
             .init(hz: 9_996_000, name: "RWM time signal, Moscow", category: .beacon, mode: .cw),
@@ -135,18 +152,27 @@ enum BandPlan {
             .init(hz: 28_200_000, name: "International beacon project", category: .beacon, mode: .cw),
             .init(hz: 121_500_000, name: "Aircraft emergency", category: .aircraft, mode: .am, width: 3_000),
             .init(hz: 131_525_000, name: "Aircraft text messages (ACARS)", category: .aircraft, mode: .am, width: 3_000),
+            .init(hz: 131_550_000, name: "Aircraft text messages (ACARS)", category: .aircraft, mode: .am, width: 3_000),
+            .init(hz: 131_825_000, name: "Aircraft text messages (ACARS)", category: .aircraft, mode: .am, width: 3_000),
             .init(hz: 131_725_000, name: "Aircraft text messages (ACARS)", category: .aircraft, mode: .am, width: 3_000),
             .init(hz: 136_975_000, name: "Aircraft data link (VDL2)", category: .aircraft, mode: .am, width: 6_000),
             .init(hz: 144_800_000, name: "APRS position reports", category: .digital, mode: .nfm, width: 3_000),
             .init(hz: 145_500_000, name: "2 m FM calling", category: .ham, mode: .nfm, width: 3_000),
             .init(hz: 145_800_000, name: "Space station downlink", category: .satellite, mode: .nfm, width: 4_000),
+            .init(hz: 145_825_000, name: "Space station packet radio", category: .satellite, mode: .nfm, width: 4_000),
             .init(hz: 156_800_000, name: "Marine channel 16", category: .other, mode: .nfm, width: 3_000),
             .init(hz: 161_975_000, name: "Ship positions (AIS)", category: .other, mode: .nfm, width: 3_000),
             .init(hz: 162_025_000, name: "Ship positions (AIS)", category: .other, mode: .nfm, width: 3_000),
         ]
 
     static func landmark(near hz: Double) -> Landmark? {
-        landmarks.first { $0.mode == .usb ? (hz >= $0.hz - 100 && hz <= $0.hz + $0.width) : abs(hz - $0.hz) <= $0.width }
+        landmarks.first {
+            switch $0.mode {
+            case .usb: hz >= $0.hz - 100 && hz <= $0.hz + $0.width
+            case .lsb: hz <= $0.hz + 100 && hz >= $0.hz - $0.width
+            default: abs(hz - $0.hz) <= $0.width
+            }
+        }
     }
 
     /// DAB blocks are 1.5 MHz wide: visible in the sweep, but too wide for this receiver to decode.
@@ -159,4 +185,14 @@ enum BandPlan {
         }
         return out
     }()
+}
+
+func megahertz(_ hz: Double) -> String {
+    func short(_ format: String, _ v: Double, _ unit: String, keep: Int) -> String {
+        var t = String(format: format, v)
+        while t.hasSuffix("0"), t.split(separator: ".").last!.count > keep { t.removeLast() }
+        return (t.hasSuffix(".") ? String(t.dropLast()) : t) + " " + unit
+    }
+    if hz < 1e6 { return short("%.2f", hz / 1e3, "kHz", keep: 0) }
+    return hz > 87e6 && hz < 108.01e6 ? short("%.1f", hz / 1e6, "MHz", keep: 1) : short("%.4f", hz / 1e6, "MHz", keep: 3)
 }

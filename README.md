@@ -1,6 +1,6 @@
-# Band Atlas
+# Band Atlas: automatic Airspy HF+ scanner for Mac
 
-A Mac app that maps everything your Airspy HF+ can receive, and lets you listen to any of it with one click.
+Band Atlas is a free, open-source SDR (software-defined radio) app for macOS. Plug in an Airspy HF+ and it scans everything the receiver can hear by itself, from long wave and short wave to VHF. It finds the signals, sorts them, records them and puts them on a map. Click one to listen. It is made for short wave listeners, radio amateurs and anyone curious about what is on the air.
 
 ![The map of signals, the list below it and the player at the bottom, running the built-in demo](docs/screenshot.png)
 
@@ -8,19 +8,40 @@ A Mac app that maps everything your Airspy HF+ can receive, and lets you listen 
 
 ## What it does
 
-- **Sweeps the whole range** of the receiver, 60 kHz to 31 MHz and 60 to 260 MHz, in about two minutes, then keeps looking for new signals.
+- **Scans automatically.** It starts when you plug in the receiver, and you never have to tune. It sweeps the whole range of the receiver, 9 kHz to 31 MHz and 60 to 260 MHz, in about two minutes, then keeps looking for new signals.
+- **Records conversations.** Whenever you aren't listening live, it patrols the airband, ham radio, marine, CB and other voice bands and records when somebody talks. Stations that never pause are left out by themselves, and you can block any frequency. Recordings not heard yet are shown in bold, like new mail.
+- **Keeps what you want to keep.** Recordings are deleted after a number of days you choose. One click saves one to the library for good, with its frequency, time, strength and your note.
+- **Reads digital signals** and picks the right decoder by itself; see the table below.
 - **Sorts what it finds** by kind: radio stations, ham radio, FT8 and digital, aircraft, satellites, beacons.
-- **Names what it can.** FM stations show their own name and the song text they send (RDS). Morse is turned into text, and navigation beacons are named by the identifier they key.
+- **Names what it can.** FM stations show their own name and the song text they send (RDS), and navigation beacons are named by the identifier they key.
 - **Plays any signal live** when you click it, with a waterfall of its surroundings. FM, narrow FM, AM, USB, LSB and CW.
-- **Keeps the last minute** of the signals it visits as M4A files, which you can replay as a loop or share.
-- **Reads wireless thermometers** at 433.92 MHz: temperature, humidity and signal strength. The Airspy HF+ stops at 260 MHz, so this needs a converter in front of it.
+- **Cleans up voices** with a noise filter based on a small neural network, live and in recordings. Recordings are stored unfiltered.
+- **Knows famous signals**, from the DCF77 clock near Frankfurt to the transmitters that reach submarines, with the times when they are on the air.
 - **Stays on your Mac.** It uses no network; the sandbox only lets it talk to USB.
 
 Names come from the band plan for Europe (ITU Region 1), so they say what a frequency is normally used for. They don't prove who is transmitting.
 
-## What it doesn't do yet
+## What it can read
 
-FT8 and aircraft text messages are found and can be heard, but not decoded. The thermometer reader has been checked with generated signals only, not with a real sensor and converter. DAB blocks are shown on the map but can't be played, because they are wider than this receiver can hear at once.
+| Signal | What you see | How it was checked |
+| --- | --- | --- |
+| FM station data (RDS) | Station name, song text | On the air |
+| Morse code | Text, and the names of beacons, also through interference | On the air |
+| FT8, FT4 | Every message, also in plain words | On the air, and 60 reference recordings from ft8_lib |
+| Packet radio, APRS | Positions, weather, messages | On the air |
+| Aircraft text messages (ACARS) | The text, with aircraft and flight | Generated signals |
+| Pictures (SSTV) | The picture, line by line: Martin, Scottie, Robot and PD formats | Generated signals and files made by [PySSTV](https://github.com/dnet/pySSTV) |
+| VOR navigation beacons | Your direction from the beacon | On the air. Whether the direction is right was checked with generated signals. |
+| Landing beams (ILS) | Which side of the runway line you are on | Generated signals |
+| DCF77 clock | Time and date | Generated signals |
+| Navy transmitters on very long waves | Whether it really is one. The messages are encrypted. | On the air |
+| Wireless thermometers at 433.92 MHz | Temperature, humidity | Generated signals. Needs a frequency converter, because the Airspy HF+ stops at 260 MHz. |
+
+## What it doesn't do
+
+- It can follow conversations only within 600 kHz at a time, so while it listens in one place it misses the others.
+- DAB blocks are shown on the map but can't be played, because they are wider than this receiver can hear at once. Amateur television is too wide for the same reason.
+- AIS, VDL2, weather satellite pictures and digital voice (DMR, D-STAR and others) are not decoded.
 
 ## Requirements
 
@@ -28,6 +49,21 @@ FT8 and aircraft text messages are found and can be heard, but not decoded. The 
 - An Airspy HF+ with an antenna. Without one, choose Receiver > Open Demo.
 
 Only one program can use the receiver at a time, so close other radio apps first.
+
+## Which receivers work
+
+| Receiver | Works? |
+| --- | --- |
+| Airspy HF+ | Yes. The app was made with one. |
+| Airspy HF+ Discovery | It should, because it uses the same driver library, but nobody has tried it. [Tell us](https://github.com/lgibelli/BandAtlas/issues) if you do. |
+| Airspy R2, Airspy Mini | No |
+| RTL-SDR dongles | No. On a Mac, use [SDR++](https://github.com/AlexandreRouma/SDRPlusPlus), [Gqrx](https://github.com/gqrx-sdr/gqrx) or [SDRangel](https://github.com/f4exb/sdrangel). |
+
+SDR++ and SDRangel also support the Airspy HF+. You tune them yourself, and they handle many more receivers. Band Atlas goes through the whole range on its own and lists what is on the air.
+
+## Ham radio bands
+
+It covers 630 m, 160 m to 10 m, 4 m and 2 m, with the band limits for Europe. The receiver has a gap between 31 and 60 MHz and stops at 260 MHz, so 6 m and 70 cm are out of reach. The app only receives.
 
 ## Build
 
@@ -50,13 +86,15 @@ Sensors of the Nexus, Rubicson, Prologue, GT-WT-02, inFactory, LaCrosse TX141 (a
 | Folder | Contents |
 | --- | --- |
 | `App` | The SwiftUI interface and audio output |
-| `Core` | Sweeping, signal detection, demodulation, RDS, Morse, thermometers, recording, band plan |
+| `Core` | Sweeping, signal detection, demodulation, all decoders, chatter recording, the library, band plan |
 | `USB` | The USB functions libairspyhf needs, written on Apple's IOKit |
 | `Vendor/airspyhf` | libairspyhf 1.6.8, built for Apple silicon, with its header and licence |
+| `Vendor/ft8_lib` | The decoder of ft8_lib, for FT8 and FT4 |
+| `Vendor/rnnoise` | RNNoise with its small model, for the noise filter |
 | `Tests` | Tests that run without a receiver |
 
 ## Licence
 
-Band Atlas is under the [Apache License 2.0](LICENSE). It includes [libairspyhf](https://github.com/airspy/airspyhf), which is under the BSD 3-Clause License; see [THIRD-PARTY.txt](THIRD-PARTY.txt).
+Band Atlas is under the [Apache License 2.0](LICENSE). It includes [libairspyhf](https://github.com/airspy/airspyhf) and [RNNoise](https://github.com/xiph/rnnoise), both under the BSD 3-Clause License, and the decoder of [ft8_lib](https://github.com/kgoba/ft8_lib), under the MIT License; see [THIRD-PARTY.txt](THIRD-PARTY.txt).
 
 Band Atlas is not affiliated with Airspy. What you may listen to, record or share depends on the law where you are.

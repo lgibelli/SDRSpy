@@ -167,6 +167,10 @@ final class Demodulator {
     private(set) var power: Float = 0
     /// FM only: everything the station transmits, at 192 kHz, before it is cut down to the sound.
     private(set) var multiplex: [Float] = []
+    /// The sound before its loudness is evened out, which is what decoders want.
+    private(set) var plain: [Float] = []
+    /// AM only: strength of the signal within 12 kHz either side, wide enough for what navigation beacons send.
+    private(set) var envelope: [Float] = []
 
     private let mixer: Mixer
     private let first: (FIR, FIR)
@@ -223,6 +227,7 @@ final class Demodulator {
     func process(_ x: IQ) -> [Float] {
         let mixed = mixer(x)
         var z = IQ(re: first.0(mixed.re), im: first.1(mixed.im))
+        if mode == .am { envelope = vDSP.hypot(z.re, z.im) }
         if let channel { z = IQ(re: channel.0(z.re), im: channel.1(z.im)) }
         power = vDSP.meanSquare(z.re) + vDSP.meanSquare(z.im)
         switch mode {
@@ -233,6 +238,7 @@ final class Demodulator {
             return y
         case .nfm:
             var y = audio!(discriminate(z, gain: Float(Rate.audio / (2 * Double.pi * 3_500))))
+            plain = y
             blockLow(&y, below: 250)     // removes repeater access tones
             return y
         case .am:
@@ -243,9 +249,11 @@ final class Demodulator {
             carrier = carrier == 0 ? mean : carrier * 0.95 + mean * 0.05
             vDSP.multiply(0.6 / max(carrier, 1e-9), env, result: &env)
             blockLow(&env, below: 100)
+            plain = env
             return vDSP.clip(env, to: -1...1)
         case .usb, .lsb, .cw:
             var y = restore!(z).re
+            plain = y
             leveler.apply(&y)
             return y
         }

@@ -1,10 +1,12 @@
+import Accelerate
 import Foundation
 
-/// Drives the receiver: sweeps everything it can hear, goes back to record what it found,
-/// and drops all that the moment the user wants to listen to something.
+/// Drives the receiver: sweeps everything it can hear, follows conversations, reads digital modes, goes back
+/// to record the rest, and drops all that the moment the user wants to listen to something.
 final class Scanner {
     enum Activity: Equatable {
         case sweeping(Double), recording(Double, Int), listening(Double), sensors, paused, stopped(String)
+        case patrolling(Double), following(Double, Int), decoding(Double, String)
     }
     struct Callbacks {
         var activity: (Activity, _ firstSweep: Double?) -> Void = { _, _ in }
@@ -14,14 +16,18 @@ final class Scanner {
         var audio: ([Float]) -> Void = { _ in }
         var level: (_ snr: Float, _ open: Bool) -> Void = { _, _ in }
         var burst: (Burst) -> Void = { _ in }
+        var decoded: (Signal, Decoded) -> Void = { _, _ in }
+        var channels: ([Channel]) -> Void = { _ in }
     }
 
     static let step = 2 * Detector.usable
-    static let windows: [Double] = Array(stride(from: 360_000, to: 31_000_000, by: step)).filter { $0 + 300_000 <= 31_000_000 }
+    /// The first window reaches below long wave, where receivers of this kind can't be centred.
+    static let windows: [Double] = [160_000] + Array(stride(from: 360_000, to: 31_000_000, by: step)).filter { $0 + 300_000 <= 31_000_000 }
         + Array(stride(from: 60_300_000, to: 260_000_000, by: step)).filter { $0 + 300_000 <= 260_000_000 }
 
     private let source: RadioSource
     private let loops: LoopStore
+    private let recordings: RecordingStore?
     private let callbacks: Callbacks
     private let fft = Spectrum()
     private let lock = NSLock()
@@ -35,13 +41,25 @@ final class Scanner {
     private var visited: [Double: Date] = [:]
     /// Loops come back from another queue and are merged in by the scanner's own thread.
     private var finished: [(String, Signal.Loop)] = []
+    /// Decoders may answer from other queues too.
+    private var inbox: [(Signal, Decoded)] = []
+    private var plan: ChatterPlan
+    private var channels: [Int: Channel] = [:]
 
-    init(source: RadioSource, loops: LoopStore, known: [Signal] = [], callbacks: Callbacks) {
+    init(source: RadioSource, loops: LoopStore, recordings: RecordingStore? = nil, known: [Signal] = [], channels: [Channel] = [], plan: ChatterPlan = .init(), skipFirstSweep: Bool = false, callbacks: Callbacks) {
         self.source = source
         self.loops = loops
+        self.recordings = recordings
         self.callbacks = callbacks
+        self.plan = plan
+        if skipFirstSweep { swept = Self.windows.count }
         for s in known { signals[s.id] = s }
+        for c in channels { self.channels[c.id] = c }
     }
+    private var prefersDigital = false
+    func prefer(digital on: Bool) { lock.withLock { prefersDigital = on } }
+    func follow(_ new: ChatterPlan) { lock.withLock { plan = new } }
+    private var currentPlan: ChatterPlan { lock.withLock { plan } }
 
     func start() {
         let t = Thread { [self] in run(); source.close() }
@@ -78,9 +96,7 @@ final class Scanner {
             } else if swept < Self.windows.count {
                 ok = sweepNext()          // the first pass over everything comes before any recording
             } else {
-                // Then alternate: record one busy window, look again at a few others.
-                ok = recordNext()
-                for _ in 0..<24 where ok && !interrupted { ok = sweepNext() }
+                ok = oneRound()
             }
             if !ok {
                 publish()
@@ -90,9 +106,27 @@ final class Scanner {
         }
     }
 
+    /// About two minutes, most of them spent where people talk.
+    private func oneRound() -> Bool {
+        if Date() > longWaveDue { longWaveDue = Date().addingTimeInterval(3_600); guard longWaveVisit() else { return false } }
+        let chatter = currentPlan.isOn
+        if lock.withLock({ prefersDigital }) {
+            // Somebody is looking at the messages, so they come first for now.
+            for _ in 0..<2 { guard digitalVisit() else { return false } }
+        } else if chatter, !patrol(seconds: 45) { return false }
+        for _ in 0..<24 where !interrupted { guard sweepNext() else { return false } }
+        guard digitalVisit() else { return false }
+        if chatter, !patrol(seconds: 45) { return false }
+        guard beaconVisit() else { return false }
+        return recordNext()
+    }
+
     // MARK: Sweep
 
     private func sweepNext() -> Bool {
+        // Places the patrol looks at all the time need no sweeping.
+        let seen = swept < Self.windows.count || !currentPlan.isOn ? [] : Set(currentPlan.windows)
+        while seen.contains(Self.windows[next]), seen.count < Self.windows.count { next = (next + 1) % Self.windows.count }
         let centre = Self.windows[next]
         next = (next + 1) % Self.windows.count
         callbacks.activity(.sweeping(centre), swept < Self.windows.count ? Double(swept) / Double(Self.windows.count) : nil)
@@ -112,12 +146,14 @@ final class Scanner {
         return all
     }
 
-    private func examine(_ spectrum: [Float], at centre: Double) {
+    @discardableResult private func examine(_ spectrum: [Float], at centre: Double, quick: Bool = false) -> [Detection] {
         let here = Detector(spectrum: spectrum, centre: centre, knownFloor: floors[centre])
         // Let the remembered noise floor rise slowly, so one lucky quiet moment doesn't stick.
         floors[centre] = min(here.floor * 1.1, Detector.quietLevel(spectrum))
-        for d in here.find() { note(d) }
-        callbacks.strip(centre, spectrum, here.floor)
+        let found = here.find()
+        for d in found { note(d) }
+        if !quick { callbacks.strip(centre, spectrum, here.floor) }
+        return found
     }
 
     private func note(_ d: Detection) {
@@ -138,7 +174,49 @@ final class Scanner {
     private func publish() { callbacks.signals(Array(signals.values)) }
 
     private func mergeFinishedLoops() {
-        for (id, loop) in lock.withLock({ defer { finished = [] }; return finished }) { signals[id]?.loop = loop }
+        let (loops, news) = lock.withLock { defer { finished = []; inbox = [] }; return (finished, inbox) }
+        for (id, loop) in loops { signals[id]?.loop = loop }
+        for (signal, d) in news {
+            take(d, from: signal)
+            callbacks.decoded(signal, d)
+        }
+    }
+
+    private func tap(_ s: Signal, _ centre: Double, live: Bool = false) -> LoopTap {
+        LoopTap(s, centre: centre, decoders: Decoders.suitable(for: s, live: live) { [weak self] d in
+            guard let self else { return }
+            lock.withLock { self.inbox.append((s, d)) }
+        })
+    }
+
+    /// Writes what was decoded next to the signal it came from.
+    private func take(_ d: Decoded, from source: Signal) {
+        var s = signals[source.id] ?? source
+        switch d {
+        case .slot(let kind, let messages):
+            guard !messages.isEmpty else { return }
+            let calls = messages.map(\.text).joined(separator: "   ")
+            s.text = "\(messages.count) \(messages.count == 1 ? "message" : "messages"): \(calls)"
+            if s.id == "manual" { break }
+            s.name = kind.rawValue; s.category = .digital; s.snr = max(s.snr, 10)
+        case .message(let m):
+            s.text = [m.from, m.text].compactMap { $0 }.joined(separator: ": ")
+            s.snr = max(s.snr, 10)
+        case .picture(let p): s.text = p.progress < 1 ? "Receiving a picture, \(p.mode), \(Int(p.progress * 100)) %" : "Sent a picture, \(p.mode)"
+        case .guidance(.bearing(let degrees, _)): s.text = String(format: "You are %.0f° from this beacon", degrees); s.name = "VOR beacon"
+        case .guidance(.landing(let side)): s.text = abs(side) < 0.1 ? "You are on the runway line" : "You are to the \(side < 0 ? "left" : "right") of the runway line"; s.name = "Landing beam (ILS)"
+        case .clock(let t): s.text = "Sent the time: " + t.formatted(date: .abbreviated, time: .shortened); prove()
+        case .navy: s.text = "Recognised by its rhythm, 200 bits a second. The content is encrypted."; prove()
+        }
+        func prove() {
+            guard let mark = BandPlan.landmark(near: s.hz) else { return }
+            s.name = mark.name; s.category = mark.category
+            s.station = mark.name.split(separator: ", ").last.map(String.init)
+        }
+        guard s.id != "manual" else { return }
+        s.lastSeen = Date()
+        s.bare = false
+        signals[s.id] = s
     }
 
     private func learn(_ tap: LoopTap) {
@@ -148,12 +226,24 @@ final class Scanner {
         if let text { signals[tap.signal.id]?.text = text }
     }
 
-    private func save(_ tap: LoopTap) {
+    @discardableResult private func save(_ tap: LoopTap) -> [Int16] {
         learn(tap)
-        let id = tap.signal.id, when = Date()
-        loops.append(tap.take(), to: id) { [self] seconds in
-            lock.withLock { finished.append((id, .init(recorded: when, seconds: seconds))) }
+        let id = tap.signal.id, when = Date(), samples = tap.take()
+        if id != "manual" {
+            loops.append(samples, to: id) { [self] seconds in
+                lock.withLock { finished.append((id, .init(recorded: when, seconds: seconds))) }
+            }
         }
+        return samples
+    }
+
+    /// Keeps a stretch of sound as a recording of its own.
+    private func archive(_ samples: [Int16], _ kind: Recording.Kind, of signal: Signal, from start: Date, parts: Int = 1, speech: Float? = nil) {
+        let s = signals[signal.id] ?? signal, seconds = Double(samples.count) / LoopStore.rate
+        guard seconds >= 1 else { return }
+        // What was listened to live counts as heard.
+        recordings?.add(Recording(kind: kind, hz: s.hz, mode: s.mode, name: s.name.isEmpty ? BandPlan.band(at: s.hz)?.name ?? "Between bands" : s.name, station: s.station, band: s.band,
+                                  category: s.category, start: start, seconds: seconds, snr: signal.snr, parts: parts, speech: speech, text: s.text, heard: kind == .live), samples: samples)
     }
 
     // MARK: Recording visits
@@ -162,7 +252,9 @@ final class Scanner {
 
     /// Goes to the window, among those with something to hear, that has waited longest.
     private func recordNext() -> Bool {
-        let busy = Dictionary(grouping: signals.values.filter(worthRecording)) { s in
+        let plan = currentPlan
+        func elsewhere(_ s: Signal) -> Bool { plan.isOn && BandPlan.band(at: s.hz).flatMap(ChatterPlan.place).map(plan.places.contains) == true }
+        let busy = Dictionary(grouping: signals.values.filter { worthRecording($0) && !elsewhere($0) && $0.category != .digital }) { s in
             Self.windows.min { abs($0 - s.hz) < abs($1 - s.hz) }!
         }
         // Among places not recorded yet, start where there is most to enjoy.
@@ -173,7 +265,7 @@ final class Scanner {
         }) else { return true }
         visited[centre] = Date()
         let chosen = busy[centre]!.sorted { $0.loop?.recorded ?? .distantPast < $1.loop?.recorded ?? .distantPast }.prefix(12)
-        let taps = chosen.map { LoopTap($0, centre: centre) }
+        let taps = chosen.map { tap($0, centre) }, start = Date()
         callbacks.activity(.recording(centre, taps.count), nil)
         source.tune(centre)
         guard let x = collect(blocks: 10) else { return false }
@@ -185,8 +277,276 @@ final class Scanner {
             guard let x = source.read() else { return false }
             DispatchQueue.concurrentPerform(iterations: taps.count) { _ = taps[$0].process(x, noise: noise) }
         }
-        taps.forEach(save)
+        for t in taps {
+            t.decoders.forEach { $0.finish() }
+            let sound = save(t), s = signals[t.signal.id] ?? t.signal
+            // Unidentified hum is worth a look by the decoders, but not a recording of its own.
+            if s.category != .other || s.station != nil { archive(sound, .visit, of: s, from: start) }
+        }
         return true
+    }
+
+    // MARK: Very long waves
+
+    /// Not at once, because it takes a while.
+    private var longWaveDue = Date().addingTimeInterval(400)
+
+    /// Once an hour: is the clock on the air, and which navies? Proving it takes more than a minute.
+    private func longWaveVisit() -> Bool {
+        let now = Date(), centre = Self.windows[0]
+        callbacks.activity(.decoding(centre, "very long waves"), nil)
+        source.tune(centre)
+        guard let x = collect(blocks: 20) else { return false }
+        let spectrum = fft.power(x), noise = noisePerHertz(Detector.quietLevel(spectrum), centre)
+        let taps = BandPlan.landmarks.filter { $0.isNavy || $0.hz == 77_500 }.map { m -> LoopTap in
+            let id = "\(Int((m.hz / 100).rounded()))-\(m.mode.rawValue)"
+            return tap(signals[id] ?? Signal(id: id, hz: m.hz, mode: m.mode, name: m.name, band: BandPlan.band(at: m.hz)?.name ?? "Time signals", category: m.category, snr: 10, firstSeen: now, lastSeen: now), centre)
+        }
+        while Date().timeIntervalSince(now) < 100, !interrupted {
+            guard let x = source.read() else { return false }
+            let time = Date()
+            DispatchQueue.concurrentPerform(iterations: taps.count) { _ = taps[$0].process(x, noise: noise, at: time) }
+        }
+        mergeFinishedLoops()
+        return true
+    }
+
+    // MARK: Beacon names
+
+    private var beaconsAsked: [String: Date] = [:]
+
+    /// A beacon says its name every few seconds, but often through clicks, so it takes a minute to be sure of it.
+    private func beaconVisit() -> Bool {
+        let now = Date()
+        func nameless(_ s: Signal) -> Bool {
+            s.category == .beacon && s.mode == .am && s.station == nil && s.snr > 12 && now.timeIntervalSince(s.lastSeen) < 3_600 && now.timeIntervalSince(beaconsAsked[s.id] ?? .distantPast) > 6 * 3_600
+        }
+        guard !interrupted, let first = signals.values.filter(nameless).max(by: { $0.snr < $1.snr }) else { return true }
+        let centre = first.hz + 100_000
+        callbacks.activity(.decoding(centre, "beacon names"), nil)
+        source.tune(centre)
+        guard let x = collect(blocks: 20) else { return false }
+        let noise = noisePerHertz(Detector.quietLevel(fft.power(x)), centre)
+        let here = signals.values.filter { nameless($0) && abs($0.hz - centre) < Detector.usable - 10_000 }.sorted { $0.snr > $1.snr }.prefix(8)
+        for s in here { beaconsAsked[s.id] = now }
+        let taps = here.map { tap($0, centre) }
+        while Date().timeIntervalSince(now) < 65, !interrupted {
+            guard let x = source.read() else { return false }
+            let time = Date()
+            DispatchQueue.concurrentPerform(iterations: taps.count) { _ = taps[$0].process(x, noise: noise, at: time) }
+        }
+        // Interrupted too early, it gets another chance.
+        if Date().timeIntervalSince(now) < 45 { for s in here { beaconsAsked[s.id] = nil } }
+        mergeFinishedLoops()
+        return true
+    }
+
+    // MARK: Digital modes
+
+    /// Where messages are worth waiting for, busiest first, with a centre that leaves the frequency itself clear.
+    private static let digitalPlaces: [(centre: Double, slot: Bool)] = [7.074, 14.074].map(ft8) + [(144_900_000, false)] + [10.136, 3.573].map(ft8) + [(131_660_000, false)]
+        + [21.074, 28.074, 18.100, 5.357, 24.915, 1.840, 144.174].map(ft8)
+    private static func ft8(_ mhz: Double) -> (centre: Double, slot: Bool) { (mhz * 1e6 + 110_000, true) }
+    private let began = Date(timeIntervalSinceNow: -3_600)
+    private var digitalVisits: [Double: Date] = [:], digitalLuck: [Double: Int] = [:]
+
+    private func digitalVisit() -> Bool {
+        guard !interrupted else { return true }
+        // Places where something was read or at least heard lately come round more often.
+        let now = Date()
+        func heard(_ p: Double) -> Bool { signals.values.contains { $0.category == .digital && abs($0.hz - p) < Detector.usable && now.timeIntervalSince($0.lastSeen) < 1_800 } }
+        let weights = Dictionary(uniqueKeysWithValues: Self.digitalPlaces.map { ($0.centre, digitalLuck[$0.centre, default: 0] > 0 ? 5.0 : heard($0.centre) ? 3 : 1) })
+        let place = Self.digitalPlaces.max { a, b in
+            func due(_ p: Double) -> Double { now.timeIntervalSince(digitalVisits[p] ?? began) * weights[p]! }
+            return due(a.centre) < due(b.centre)
+        }!
+        digitalVisits[place.centre] = now
+        var end = now.addingTimeInterval(20)
+        if place.slot {
+            // Messages start every 15 seconds. Use the wait to sweep a little more.
+            let begin = (now.timeIntervalSince1970 / 15).rounded(.up) * 15
+            while begin - Date().timeIntervalSince1970 > 0.45, !interrupted { guard sweepNext() else { return false } }
+            end = Date(timeIntervalSince1970: begin + 15.15)
+        }
+        guard !interrupted else { return true }
+        let marks = BandPlan.landmarks.filter { $0.isData && !$0.name.contains("AIS") && !$0.name.contains("VDL2") && !$0.name.contains("SSTV") && abs($0.hz - place.centre) < Detector.usable }
+        callbacks.activity(.decoding(place.centre, place.slot ? "FT8" : place.centre > 140e6 ? "APRS" : "ACARS"), nil)
+        source.tune(place.centre)
+        guard let x = collect(blocks: 5) else { return false }
+        let noise = noisePerHertz(Detector.quietLevel(fft.power(x)), place.centre)
+        let taps = marks.map { m -> LoopTap in
+            let id = "\(Int((m.hz / 100).rounded()))-\(m.mode.rawValue)"
+            return tap(signals[id] ?? Signal(id: id, hz: m.hz, mode: m.mode, name: m.name, band: BandPlan.band(at: m.hz)?.name ?? "", category: m.category, snr: 0, firstSeen: now, lastSeen: now), place.centre)
+        }
+        let before = digitalLuck[place.centre, default: 0]
+        digitalLuck[place.centre] = max(0, before - 1)
+        while Date() < end, !interrupted {
+            guard let x = source.read() else { return false }
+            let time = Date()
+            DispatchQueue.concurrentPerform(iterations: taps.count) { _ = taps[$0].process(x, noise: noise, at: time) }
+        }
+        for t in taps { t.decoders.forEach { $0.finish() } }
+        Thread.sleep(forTimeInterval: 0.05)
+        if lock.withLock({ inbox.contains { if case .slot(_, let m) = $0.1 { !m.isEmpty } else { true } } }) { digitalLuck[place.centre] = 4 }
+        mergeFinishedLoops()
+        return true
+    }
+
+    // MARK: Chatter
+
+    private var patrolNext = 0, busyNext = 0, stayed: [Double: Date] = [:], averages: [Double: [Float]] = [:], stirred: [Double: Date] = [:], lastShown = Date.distantPast, lastTold = Date()
+
+    /// Looks at the voice bands in turn, twelve times a second, and stays where somebody talks.
+    private func patrol(seconds: Double) -> Bool {
+        let end = Date().addingTimeInterval(seconds)
+        var turn = 0
+        while Date() < end, !interrupted {
+            let plan = currentPlan, windows = plan.windows
+            guard plan.isOn, !windows.isEmpty else { return true }
+            // Every other look goes to a place where people talked within the last day.
+            let lately = channels.values.filter { $0.lastVoice.map { Date().timeIntervalSince($0) < 86_400 } == true && !plan.blocks($0.hz) }.sorted { $0.lastVoice! > $1.lastVoice! }
+            var favourites: [Double] = []
+            for c in lately { let w = windows.min { abs($0 - c.hz) < abs($1 - c.hz) }!; if !favourites.contains(w), Date().timeIntervalSince(stayed[w] ?? .distantPast) > 8 { favourites.append(w) }; if favourites.count == 10 { break } }
+            turn += 1
+            let centre: Double
+            if turn % 2 == 0, !favourites.isEmpty { busyNext += 1; centre = favourites[busyNext % favourites.count] } else {
+                // Where nothing has stirred lately, every third time round is enough.
+                repeat { patrolNext += 1 } while patrolNext / windows.count % 3 != patrolNext % 3 && Date().timeIntervalSince(stirred[windows[patrolNext % windows.count]] ?? .distantPast) > 1_800
+                centre = windows[patrolNext % windows.count]
+            }
+
+            let show = Date().timeIntervalSince(lastShown) > 0.3
+            if show { lastShown = Date(); callbacks.activity(.patrolling(centre), nil) }
+            source.tune(centre)
+            var first: [IQ] = []
+            for _ in 0..<(centre < 40e6 ? 12 : 4) { guard let x = source.read() else { return false }; first.append(x) }
+            var all = IQ()
+            for x in first { all.re += x.re; all.im += x.im }
+            let spectrum = fft.power(all), found = examine(spectrum, at: centre, quick: true)
+            // Such short looks are rough; the map gets their average.
+            let smooth = averages[centre].map { old in vDSP.add(vDSP.multiply(0.8, old), vDSP.multiply(0.2, spectrum)) } ?? spectrum
+            averages[centre] = smooth
+            if show { callbacks.strip(centre, smooth, Detector.quietLevel(smooth)) }
+            let wanted = worthFollowing(found, plan)
+            look(found, at: centre)
+            if !wanted.isEmpty { stirred[centre] = Date() }
+            if !wanted.isEmpty, !stay(at: centre, wanted, first, spectrum) { return false }
+            mergeFinishedLoops()
+            if Date().timeIntervalSince(lastTold) > 5 { lastTold = Date(); callbacks.channels(Array(channels.values)); publish() }
+        }
+        return true
+    }
+
+    private func key(_ hz: Double, _ mode: Mode) -> Int {
+        let exact = Int((hz / 100).rounded())
+        if channels[exact] != nil || mode == .am || mode == .nfm { return exact }
+        return channels.values.filter { $0.mode == mode && abs($0.hz - hz) < 1_500 }.min { abs($0.hz - hz) < abs($1.hz - hz) }?.id ?? exact
+    }
+
+    private func worthFollowing(_ found: [Detection], _ plan: ChatterPlan) -> [Detection] {
+        let now = Date()
+        return found.filter { d in
+            guard plan.covers(d) else { return false }
+            guard let c = channels[key(d.hz, d.mode)] else { return true }
+            return c.restsUntil < now && (!c.isConstant(now: now) || plan.wants(d.hz))
+        }
+    }
+
+    /// Remembers which known frequencies were in use at this look.
+    private func look(_ found: [Detection], at centre: Double) {
+        let there = Set(found.map { key($0.hz, $0.mode) })
+        for (k, c) in channels where abs(c.hz - centre) < Detector.usable { channels[k]!.look(there.contains(k)) }
+    }
+
+    /// Follows everything in this window until it has been quiet for a while.
+    private func stay(at centre: Double, _ wanted: [Detection], _ first: [IQ], _ spectrum: [Float]) -> Bool {
+        let watch = Watch(self, centre: centre, spectrum: spectrum), began = Date()
+        watch.follow(wanted, first)
+        var told = -1
+        while !interrupted, Date().timeIntervalSince(began) < (watch.getsPicture ? 420 : 180) {
+            guard let x = source.read() else { watch.finish(); return false }
+            watch.process(x)
+            if watch.isIdle { break }
+            if watch.speaking != told { told = watch.speaking; callbacks.activity(told == 0 ? .patrolling(centre) : .following(centre, told), nil) }
+        }
+        watch.finish()
+        stayed[centre] = Date()      // others get a turn before this place is preferred again
+        return true
+    }
+
+    /// All conversations inside one receiver window.
+    private final class Watch {
+        private unowned let scanner: Scanner
+        private let centre: Double
+        private var noise: Float
+        private let avoiding: Double?
+        private var followers: [Follower] = []
+        private var recent: [IQ] = [], blocks = 0
+
+        init(_ scanner: Scanner, centre: Double, spectrum: [Float], avoiding: Double? = nil) {
+            self.scanner = scanner; self.centre = centre; self.avoiding = avoiding
+            noise = scanner.noisePerHertz(Detector.quietLevel(spectrum), centre)
+        }
+        var speaking: Int { followers.count { $0.speaks } }
+        var getsPicture: Bool { followers.contains { $0.getsPicture } }
+        var isIdle: Bool { followers.isEmpty && blocks > 150 }
+
+        func follow(_ wanted: [Detection], _ first: [IQ] = []) {
+            recent += first
+            // Speech without a carrier needs a longer look before its exact frequency is known.
+            add(wanted.filter { $0.mode == .am || $0.mode == .nfm })
+        }
+
+        private func add(_ found: [Detection]) {
+            for d in found where followers.count < 12 {
+                guard !followers.contains(where: { abs($0.tap.signal.hz - d.hz) < max(d.tolerance, 3_000) }), avoiding.map({ abs($0 - d.hz) > 5_000 }) != false else { continue }
+                let known = scanner.signals.values.first { $0.mode == d.mode && abs($0.hz - d.hz) <= d.tolerance && $0.mode != .usb && $0.mode != .lsb }
+                var s = known ?? Signal(id: "\(Int((d.hz / 100).rounded()))-\(d.mode.rawValue)", hz: d.hz, mode: d.mode, name: d.name, band: d.band, category: d.category, snr: d.snr, firstSeen: Date(), lastSeen: Date())
+                s.snr = d.snr
+                let f = Follower(scanner.tap(s, centre), at: Date().addingTimeInterval(-Double(recent.count) / 100))
+                for x in recent { f.process(x, noise: noise, at: Date()) }     // what was said before anyone noticed
+                followers.append(f)
+            }
+        }
+
+        func process(_ x: IQ) {
+            recent.append(x)
+            if recent.count > 100 { recent.removeFirst() }
+            blocks += 1
+            let now = Date(), f = followers, noise = noise
+            DispatchQueue.concurrentPerform(iterations: f.count) { f[$0].process(x, noise: noise, at: now) }
+            if blocks % 10 == 0 { search(10, [.am, .nfm]) }
+            if blocks % 50 == 0, recent.count == 100 { search(100, [.usb, .lsb], looked: blocks % 100 == 0) }
+            if blocks % 10 == 0 { for f in followers where f.verdict != .stay { close(f) } }
+        }
+
+        private func search(_ n: Int, _ modes: Set<Mode>, looked: Bool = false) {
+            var all = IQ()
+            for x in recent.suffix(n) { all.re += x.re; all.im += x.im }
+            let spectrum = scanner.fft.power(all), found = Detector(spectrum: spectrum, centre: centre, knownFloor: scanner.floors[centre]).find()
+            self.noise = self.noise * 0.9 + scanner.noisePerHertz(Detector.quietLevel(spectrum), centre) * 0.1
+            add(scanner.worthFollowing(found.filter { modes.contains($0.mode) }, scanner.currentPlan))
+            if looked {
+                scanner.look(found, at: centre)
+                found.forEach(scanner.note)
+                scanner.callbacks.strip(centre, spectrum, Detector.quietLevel(spectrum))
+            }
+        }
+
+        private func close(_ f: Follower) {
+            followers.removeAll { $0 === f }
+            let s = f.tap.signal, now = Date(), k = scanner.key(s.hz, s.mode), heard = f.detector.result
+            var c = scanner.channels[k] ?? Channel(hz: s.hz, mode: s.mode, since: now)
+            if f.speaks {
+                c.lastVoice = now
+                // Somebody who never pauses is left alone for a while, and longer each time.
+                if f.stretch > 120 { c.endless += 1; c.ignore(now: now, longest: 1_800) } else { c.rest = 0; c.endless = 0 }
+                if scanner.signals[s.id] == nil { scanner.signals[s.id] = s }
+                scanner.archive(scanner.save(f.tap), .chatter, of: s, from: f.began, parts: f.parts, speech: heard.best)
+            } else if f.hadPicture { c.rest = 0 } else if heard.judged > 0 || f.openFor > 4 { c.ignore(now: now) }
+            scanner.channels[k] = c
+        }
+        func finish() { followers.forEach(close) }
     }
 
     private func noisePerHertz(_ bin: Float, _ centre: Double) -> Float {
@@ -222,22 +582,35 @@ final class Scanner {
         publish()
         var noise = noisePerHertz(Detector.quietLevel(spectrum), centre)
 
+        let plan = currentPlan
         let near = signals.values.filter { worthRecording($0) && abs($0.hz - centre) < 290_000 }
-        let known = near.first { $0.mode == mode && abs($0.hz - hz) < 300 }
-        let me = LoopTap(known ?? Signal(id: "manual", hz: hz, mode: mode, name: "", band: "", category: .other, snr: 0, firstSeen: Date(), lastSeen: Date()), centre: centre)
-        let others = near.filter { $0.id != known?.id }.prefix(11).map { LoopTap($0, centre: centre) }
+        let known = signals.values.first { $0.mode == mode && abs($0.hz - hz) < 300 && $0.playable }
+        let band = BandPlan.band(at: hz)
+        let me = tap(known ?? Signal(id: "manual", hz: hz, mode: mode, name: BandPlan.landmark(near: hz)?.name ?? "", band: band?.name ?? "", category: band?.category ?? .other, snr: 0, firstSeen: Date(), lastSeen: Date()), centre, live: true)
+        let others = near.filter { $0.id != known?.id && (!plan.isOn || BandPlan.band(at: $0.hz).flatMap(ChatterPlan.place) == nil) }.prefix(7).map { tap($0, centre) }
         let taps = [me] + others
-        var recent = IQ(), sinceSave = 0, tick = 0
-        defer { for t in taps where t.signal.id != "manual" { save(t) } }
+        // Conversations next to the one being listened to are recorded as well.
+        let watch = plan.isOn ? Watch(self, centre: centre, spectrum: spectrum, avoiding: hz) : nil
+        var recent = IQ(), sinceSave = 0, tick = 0, session: [Int16] = [], began = Date()
+        func keep() { archive(session, .live, of: me.signal, from: began); session = []; began = Date() }
+        defer {
+            watch?.finish()
+            for t in taps { t.decoders.forEach { $0.finish() } }
+            session += save(me)
+            keep()
+            others.forEach { save($0) }
+        }
 
         while true {
             if lock.withLock({ targetChanged || isStopped }) { return true }
             guard let x = source.read() else { return false }
             var heard: [Float] = []
+            let time = Date()
             DispatchQueue.concurrentPerform(iterations: taps.count) { i in
-                let y = taps[i].process(x, noise: noise)
+                let y = taps[i].process(x, noise: noise, at: time)
                 if i == 0 { heard = y }
             }
+            watch?.process(x)
             if mode == .nfm || mode == .am, !me.open { heard = [Float](repeating: 0, count: heard.count) }
             callbacks.audio(heard)
 
@@ -253,10 +626,13 @@ final class Scanner {
                 callbacks.level(dB(me.demodulator.power / max(expected, 1e-20)), me.open)
             }
             sinceSave += 1
+            if sinceSave % 25 == 0, lock.withLock({ !inbox.isEmpty }) { mergeFinishedLoops() }
             if sinceSave % 200 == 0 { learn(me); publish() }
             if sinceSave >= 1_000 {   // every 10 s, so "the last minute" really is
                 sinceSave = 0
-                for t in taps where t.signal.id != "manual" && t.seconds > 1 { save(t) }
+                if me.seconds > 1 { session += save(me) }
+                for t in others where t.seconds > 1 { save(t) }
+                if session.count > Int(600 * LoopStore.rate) { keep() }
                 mergeFinishedLoops()
                 publish()
             }

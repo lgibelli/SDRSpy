@@ -1,0 +1,180 @@
+import Accelerate
+import Foundation
+
+/// What an aircraft navigation transmitter between 108 and 118 MHz tells a receiver about where it is.
+enum Guidance: Equatable {
+    /// VOR: magnetic bearing from the beacon to the receiver, in degrees, and how far single readings scatter.
+    case bearing(Double, spread: Double)
+    /// Landing beam: how much stronger one side's tone is. −1 is fully left of the runway line as a landing pilot sees it, +1 fully right.
+    case landing(Double)
+}
+
+/// Compares the tones these transmitters send. They differ by direction, which is the whole idea.
+final class Navigation: Decoder {
+    private let emit: (Decoded) -> Void
+    private let mixer = Mixer(shift: 9_960, rate: Rate.audio)
+    private static let taps = 193
+    private let filters = (FIR(lowpass(cutoff: 900, rate: Rate.audio, taps: taps)), FIR(lowpass(cutoff: 900, rate: Rate.audio, taps: taps)))
+    private var strength: [Float] = []
+    private var last: (Float, Float) = (1, 0)
+    private var bearings: [(Double, Double)] = [], sides: [Double] = []
+
+    init(emit: @escaping (Decoded) -> Void) { self.emit = emit }
+
+    func process(_ d: Demodulator, at time: Date) { if let g = feed(d.envelope) { emit(.guidance(g)) } }
+
+    /// `x` is the strength of the received carrier at 48 kHz. Answers once a second.
+    func feed(_ x: [Float]) -> Guidance? {
+        strength += x
+        let n = Int(Rate.audio)
+        guard strength.count >= n else { return nil }
+        let e = Array(strength.prefix(n)); strength.removeFirst(n)
+        let mean = vDSP.mean(e)
+        guard mean > 0 else { return nil }
+
+        func tone(_ v: [Float], _ hz: Double) -> (re: Double, im: Double) {
+            var re = 0.0, im = 0.0
+            for (i, s) in v.enumerated() { let a = 2 * .pi * hz * Double(i) / Rate.audio; re += Double(s) * cos(a); im -= Double(s) * sin(a) }
+            return (2 * re / Double(n), 2 * im / Double(n))
+        }
+        func depth(_ t: (re: Double, im: Double)) -> Double { (t.re * t.re + t.im * t.im).squareRoot() / Double(mean) }
+
+        // The reference: a tone at 9960 Hz whose pitch swings 30 times a second, the same in every direction.
+        let z = mixer(IQ(re: e, im: [Float](repeating: 0, count: n))), re = filters.0(z.re), im = filters.1(z.im)
+        var pitch = [Float](repeating: 0, count: n), power: Float = 0
+        for i in 0..<n {
+            pitch[i] = atan2(im[i] * last.0 - re[i] * last.1, re[i] * last.0 + im[i] * last.1) * Float(Rate.audio / (2 * .pi))
+            last = (re[i], im[i])
+            power += re[i] * re[i] + im[i] * im[i]
+        }
+        let carried = 2 * Double((power / Float(n)).squareRoot() / mean)
+        // The other 30 Hz is in the strength itself, and lags the reference by the bearing.
+        let variable = tone(e, 30), reference = tone(pitch, 30), swing = (reference.re * reference.re + reference.im * reference.im).squareRoot()
+        if depth(variable) > 0.1, carried > 0.06, (200...700).contains(swing) {
+            let late = 360 * 30 * Double(Self.taps - 1) / 2 / Rate.audio
+            let angle = (atan2(reference.im, reference.re) - atan2(variable.im, variable.re)) * 180 / .pi + late
+            bearings = (bearings + [(cos(angle * .pi / 180), sin(angle * .pi / 180))]).suffix(12)
+            sides = []
+            guard bearings.count >= 3 else { return nil }
+            let c = bearings.reduce(0) { $0 + $1.0 } / Double(bearings.count), s = bearings.reduce(0) { $0 + $1.1 } / Double(bearings.count)
+            let length = min(1, (c * c + s * s).squareRoot())
+            guard length > 0.9 else { return nil }
+            return .bearing((atan2(s, c) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360), spread: (-2 * log(length)).squareRoot() * 180 / .pi)
+        }
+        let left = depth(tone(e, 90)), right = depth(tone(e, 150))
+        if left + right > 0.2, left + right < 1.2, depth(variable) < 0.08 {
+            sides = (sides + [(right - left) / 0.155]).suffix(12)
+            bearings = []
+            guard sides.count >= 3 else { return nil }
+            return .landing(max(-1, min(1, sides.reduce(0, +) / Double(sides.count))))
+        }
+        return nil
+    }
+}
+
+/// DCF77: the transmitter near Frankfurt that sets radio clocks. Its strength drops at every second,
+/// for 0.1 s to say zero and 0.2 s to say one, and a minute of that spells out time and date.
+final class TimeSignal: Decoder {
+    private let emit: (Decoded) -> Void
+    private var levels: [Float] = []        // one for every 10 ms
+    private var count = 0
+
+    init(emit: @escaping (Decoded) -> Void) { self.emit = emit }
+
+    func process(_ d: Demodulator, at time: Date) { if let t = feed(d.power.squareRoot()) { emit(.clock(t)) } }
+
+    /// The time at the minute that has just begun.
+    func feed(_ level: Float) -> Date? {
+        levels.append(level)
+        if levels.count > 7_000 { levels.removeFirst(levels.count - 6_400) }
+        count += 1
+        guard count % 100 == 0, levels.count >= 6_150 else { return nil }
+        // Where in the second the drops begin: lay the last minute's seconds on top of each other.
+        let recent = Array(levels.suffix(6_100))
+        var fold = [Float](repeating: 0, count: 100)
+        for (i, v) in recent.enumerated() { fold[i % 100] += v }
+        let top = fold.sorted()[60]
+        let begin = (0..<100).max { a, b in drop(a) < drop(b) }!
+        func drop(_ k: Int) -> Float { (0..<8).reduce(Float(0)) { $0 + fold[(k + 92 + $1) % 100] - fold[(k + 1 + $1) % 100] } }
+        guard drop(begin) > top * 8 * 0.25 else { return nil }
+
+        var bits: [Int?] = []       // oldest first; nil where nothing dropped
+        for s in stride(from: begin, to: recent.count - 99, by: 100) {
+            let full = recent[(s + 30)..<(s + 95)].reduce(0, +) / 65
+            func down(_ a: Int, _ b: Int) -> Bool { recent[(s + a)..<(s + b)].reduce(0, +) / Float(b - a) < full * 0.6 }
+            bits.append(down(2, 9) ? (down(12, 18) ? 1 : 0) : nil)
+        }
+        // The last second of a minute has no drop. The minute that ended with it must be complete.
+        guard bits.count >= 60, let gap = bits.indices.reversed().first(where: { bits[$0] == nil }), gap >= 59, gap >= bits.count - 2 else { return nil }
+        return Self.read(Array(bits[(gap - 59)..<gap]))
+    }
+
+    static func read(_ bits: [Int?]) -> Date? {
+        guard bits.count == 59, !bits.contains(where: { $0 == nil }) else { return nil }
+        let b = bits.map { $0! }
+        func number(_ r: ClosedRange<Int>) -> Int { zip(r, [1, 2, 4, 8, 10, 20, 40, 80]).reduce(0) { $0 + b[$1.0] * $1.1 } }
+        func even(_ r: ClosedRange<Int>) -> Bool { r.reduce(0) { $0 + b[$1] } % 2 == 0 }
+        guard b[0] == 0, b[20] == 1, b[17] != b[18], even(21...28), even(29...35), even(36...58) else { return nil }
+        var c = DateComponents(year: 2000 + number(50...57), month: number(45...49), day: number(36...41), hour: number(29...34), minute: number(21...27))
+        c.timeZone = TimeZone(secondsFromGMT: b[17] == 1 ? 7_200 : 3_600)
+        guard (1...12).contains(c.month!), (1...31).contains(c.day!), c.hour! < 24, c.minute! < 60 else { return nil }
+        return Calendar(identifier: .gregorian).date(from: c)
+    }
+
+    /// The 59 bits that announce a minute, for the demo and the tests.
+    /// The bits sent before a minute counted since 1970.
+    static func bits(for minute: Int) -> [Int] { bits(Date(timeIntervalSince1970: Double(minute) * 60)) }
+
+    static func bits(_ date: Date) -> [Int] {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Europe/Berlin")!
+        let c = cal.dateComponents([.year, .month, .day, .hour, .minute, .weekday], from: date), summer = cal.timeZone.isDaylightSavingTime(for: date)
+        var b = [Int](repeating: 0, count: 59)
+        func put(_ v: Int, _ at: Int, _ n: Int) { let d = v % 10 | (v / 10) << 4; for k in 0..<n { b[at + k] = d >> k & 1 } }
+        b[17] = summer ? 1 : 0; b[18] = 1 - b[17]; b[20] = 1
+        put(c.minute!, 21, 7); b[28] = b[21...27].reduce(0, +) % 2
+        put(c.hour!, 29, 6); b[35] = b[29...34].reduce(0, +) % 2
+        put(c.day!, 36, 6); put(c.weekday! == 1 ? 7 : c.weekday! - 1, 42, 3); put(c.month!, 45, 5); put(c.year! % 100, 50, 8)
+        b[58] = b[36...57].reduce(0, +) % 2
+        return b
+    }
+}
+
+/// Tells a navy's transmitter on very long waves from a power supply nearby. Both hum at much the same place,
+/// but the navies send 200 bits a second as a tone that glides between two pitches. Multiplied by itself,
+/// such a signal leaves two thin lines exactly 100 Hz either side of twice its frequency. What they say stays encrypted.
+final class NavyRhythm: Decoder {
+    private static let rate = 500.0, size = 4_096       // 8 s, so a line is seen to an eighth of a hertz
+    private let emit: (Decoded) -> Void
+    private let mixer = Mixer(shift: 1_400, rate: Rate.audio)       // the receiver plays the carrier as 700 Hz
+    private let first = (FIR(lowpass(cutoff: 900, rate: Rate.audio, taps: 193), by: 12), FIR(lowpass(cutoff: 900, rate: Rate.audio, taps: 193), by: 12))
+    private let second = (FIR(lowpass(cutoff: 200, rate: 4_000, taps: 193), by: 8), FIR(lowpass(cutoff: 200, rate: 4_000, taps: 193), by: 8))
+    private let window = (0..<size).map { Float(pow(sin(.pi * Double($0) / Double(size)), 2)) }
+    private let dft = try? vDSP.DiscreteFourierTransform(previous: nil, count: size, direction: .forward, transformType: .complexComplex, ofType: Float.self)
+    private var re: [Float] = [], im: [Float] = [], sum = [Float](repeating: 0, count: size), rounds = 0
+
+    init(emit: @escaping (Decoded) -> Void) { self.emit = emit }
+
+    func process(_ d: Demodulator, at time: Date) { if feed(d.plain) { emit(.navy) } }
+
+    func feed(_ x: [Float]) -> Bool {
+        let z = mixer(IQ(re: vDSP.square(x), im: [Float](repeating: 0, count: x.count)))
+        re += second.0(first.0(z.re)); im += second.1(first.1(z.im))
+        guard re.count >= Self.size, let dft else { return false }
+        let t = dft.transform(real: vDSP.multiply(re.prefix(Self.size), window), imaginary: vDSP.multiply(im.prefix(Self.size), window))
+        re.removeFirst(Self.size / 2); im.removeFirst(Self.size / 2)
+        // Newer rounds count more, so a transmitter that comes or goes is noticed.
+        sum = vDSP.add(vDSP.multiply(0.9, sum), vDSP.add(vDSP.square(t.real), vDSP.square(t.imaginary)))
+        rounds += 1
+        guard rounds >= 4 else { return false }
+        return Self.isNavy(sum)
+    }
+
+    /// Both lines must be where they belong, stand out, and have nothing as strong around them.
+    private static func isNavy(_ p: [Float]) -> Bool {
+        func level(_ hz: Double, _ within: Int) -> Float { let k = Int((hz / rate * Double(size)).rounded()); return (k - within...k + within).map { p[($0 + size) % size] }.max()! }
+        let quiet = (Int(40 / rate * Double(size))...Int(160 / rate * Double(size))).flatMap { [p[$0], p[size - $0]] }.sorted()
+        let middle = quiet[quiet.count / 2]
+        return [-100.0, 100].allSatisfy { level($0, 1) > 8 * middle && level($0, 1) >= level($0, 160) } && level(0, 80) < 4 * max(level(-100, 1), level(100, 1))
+    }
+}

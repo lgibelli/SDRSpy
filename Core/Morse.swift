@@ -23,28 +23,88 @@ enum Morse {
 
     /// `audio` at 24 kHz. `tones` is where the tone can be.
     static func read(_ audio: [Float], tones: ClosedRange<Double>) -> Reading? {
-        let rate = 24_000.0, n = audio.count / 2_400 * 2_400
+        guard let (tone, x) = strongest(audio, tones) else { return nil }
+        return read(level: strength(x, tone), beacon: false)
+    }
+
+    /// The name of a navigation beacon: the same two to four letters again and again, always in the same rhythm.
+    /// Laying the repetitions on top of each other removes whatever disturbs them one at a time.
+    static func name(_ audio: [Float], tones: ClosedRange<Double>) -> String? {
+        guard let (tone, x) = strongest(audio, tones) else { return nil }
+        // Clicks and voices are as strong beside the tone as on it; the Morse is not.
+        let below = strength(x, tone - 160), above = strength(x, tone + 160)
+        var level = zip(strength(x, tone), zip(below, above)).map { max(0, $0 - max($1.0, $1.1)) }
+        func names(_ l: [Float]) -> [String] { read(level: l, beacon: true)?.whole.filter { (2...4).contains($0.count) } ?? [] }
+        let plain = Dictionary(grouping: names(level), by: { $0 }).max { $0.value.count < $1.value.count }
+        if let plain, plain.value.count > 1 { return plain.key }
+
+        let top = level.sorted()[level.count * 98 / 100]
+        level = level.map { min($0, top) }
+        guard let round = repetition(level), level.count / round >= 4 else { return nil }
+        let rounds = level.count / round
+        /// The middle value of an odd number of rounds, three times in a row so that the name is whole at least once.
+        func folded(_ which: [Int]) -> [Float] {
+            let one = (0..<round).map { i in which.map { level[$0 * round + i] }.sorted()[which.count / 2] }
+            return one + one + one
+        }
+        let all = Array(0..<rounds), odd = all.prefix(rounds - (rounds + 1) % 2)
+        guard let name = names(folded(Array(odd))).first else { return nil }
+        // It has to stay the same whichever rounds are left out, or nearly.
+        let same = all.filter { i in
+            let rest = all.filter { $0 != i && (rounds % 2 == 0 || $0 != (i + 1) % rounds) }
+            return names(folded(rest)).first == name
+        }.count
+        return same * 3 >= rounds * 2 ? name : nil
+    }
+
+    /// The strongest tone within `tones`, and the audio cut to whole tenths of a second.
+    private static func strongest(_ audio: [Float], _ tones: ClosedRange<Double>) -> (Double, [Float])? {
+        let n = audio.count / 2_400 * 2_400
         guard n >= Int(rate * 2) else { return nil }
         let x = Array(audio[..<n])
-
         let power = Spectrum(4096).power(IQ(re: x, im: [Float](repeating: 0, count: n)))
         let bin = rate / 4096, at = { (hz: Double) in 2048 + Int((hz / bin).rounded()) }
-        let range = at(tones.lowerBound)...at(tones.upperBound)
-        guard let top = range.max(by: { power[$0] < power[$1] }) else { return nil }
+        guard let top = (at(tones.lowerBound)...at(tones.upperBound)).max(by: { power[$0] < power[$1] }) else { return nil }
+        return (Double(top - 2048) * bin, x)
+    }
+    private static let rate = 24_000.0
 
-        // Follow the tone's strength, 500 times a second.
-        let z = Mixer(shift: Double(top - 2048) * bin, rate: rate)(IQ(re: x, im: [Float](repeating: 0, count: n)))
+    /// Follows the strength of one tone, 500 times a second.
+    private static func strength(_ x: [Float], _ hz: Double) -> [Float] {
+        let z = Mixer(shift: hz, rate: rate)(IQ(re: x, im: [Float](repeating: 0, count: x.count)))
         func slow(_ v: [Float]) -> [Float] {
             FIR(lowpass(cutoff: 45, rate: 1_000, taps: 61), by: 2)(FIR(lowpass(cutoff: 250, rate: rate, taps: 241), by: 24)(v))
         }
-        let re = slow(z.re), im = slow(z.im)
-        let level = zip(re, im).map { ($0 * $0 + $1 * $1).squareRoot() }.dropFirst(40)
+        return zip(slow(z.re), slow(z.im)).map { ($0 * $0 + $1 * $1).squareRoot() }.suffix(from: 40).map { $0 }
+    }
+
+    /// After how many steps the same comes again, between 3 and 15 seconds.
+    private static func repetition(_ level: [Float]) -> Int? {
+        // A fiftieth of a second is fine enough to find it, and then it is measured exactly.
+        let mean = vDSP.mean(level), v = level.map { $0 - mean }
+        let coarse = stride(from: 0, to: v.count - 9, by: 10).map { vDSP.mean(v[$0..<$0 + 10]) }
+        func likeness(_ x: [Float], _ lag: Int) -> Float {
+            guard lag > 0, lag < x.count else { return -1 }
+            return vDSP.dot(x[..<(x.count - lag)], x[lag...]) / Float(x.count - lag)
+        }
+        let all = likeness(coarse, 0 + 1), lags = Array(150...min(750, max(150, coarse.count * 2 / 5)))
+        guard lags.count > 2, all > 0 else { return nil }
+        let found = lags.map { likeness(coarse, $0) }, best = found.max()!
+        guard best > 0.2 * all else { return nil }
+        // Twice the time fits as well; the shortest one that does is right.
+        guard let i = found.indices.first(where: { i in found[i] > 0.65 * best && found[i] == found[max(0, i - 20)...min(found.count - 1, i + 20)].max()! }) else { return nil }
+        return (lags[i] * 10 - 10...lags[i] * 10 + 10).max { likeness(v, $0) < likeness(v, $1) }
+    }
+
+    /// Reads the strength of a tone, 500 values a second.
+    private static func read(level: [Float], beacon: Bool) -> Reading? {
+        guard level.count > 500 else { return nil }
         let sorted = level.sorted()
         let quiet = sorted[sorted.count / 4], loud = sorted[sorted.count * 98 / 100]
         guard loud > quiet * 3.5 else { return nil }       // a steady tone or plain noise
 
         // Short-wave signals fade, so judge each moment against its surroundings.
-        let e = Array(level), reach = 400
+        let e = level, reach = 400
         var blockTop: [Float] = stride(from: 0, to: e.count, by: 100).map { e[$0..<min(e.count, $0 + 100)].max()! }
         let tops = blockTop
         for i in tops.indices { blockTop[i] = tops[max(0, i - reach / 100)...min(tops.count - 1, i + reach / 100)].max()! }
@@ -53,10 +113,17 @@ enum Morse {
             let on = v > max(0.45 * blockTop[i / 100], 0.3 * loud)
             if runs.last?.on == on { runs[runs.count - 1].ms += 2 } else { runs.append((on, 2)) }
         }
-        // Drop clicks and dropouts too short for any operator.
+        // Drop clicks and dropouts too short for any operator. Beacons send slowly: their dots and gaps last about 100 ms or more.
         var clean: [(on: Bool, ms: Double)] = []
-        for r in runs {
-            if let l = clean.last, l.on == r.on || r.ms < 12 { clean[clean.count - 1].ms += r.ms } else { clean.append(r) }
+        func drop(_ on: Bool, below limit: Double) {
+            clean = []
+            for r in runs {
+                if let l = clean.last, l.on == r.on || r.on == on && r.ms < limit { clean[clean.count - 1].ms += r.ms } else { clean.append(r) }
+            }
+            runs = clean
+        }
+        if beacon { drop(false, below: 60); drop(true, below: 50) } else {
+            for r in runs { if let l = clean.last, l.on == r.on || r.ms < 12 { clean[clean.count - 1].ms += r.ms } else { clean.append(r) } }
         }
         if clean.first?.on == false { clean.removeFirst() } else if !clean.isEmpty { clean.removeFirst(min(2, clean.count)) }   // cut off by the start
         if clean.last?.on == true { clean.removeLast() }
@@ -89,6 +156,10 @@ enum Morse {
         let unknown = letters.filter { $0 == "\u{FFFD}" }.count
         // Noise mostly turns into E and T.
         let simple = letters.filter { $0 == "E" || $0 == "T" }.count
+        // Any steady pulsing turns into the same letters over and over, which real text rarely has side by side.
+        let doubled = zip(letters, letters.dropFirst()).filter { $0 == $1 }.count
+        // It also has far more dashes than text does, where even "CQ CQ CQ" stays below two thirds.
+        guard beacon || letters.count < 8 || doubled * 3 <= letters.count && Double(long.count) < 0.72 * Double(marks.count) else { return nil }
         guard letters.count >= 2, unknown * 8 <= letters.count, simple * 2 <= letters.count else { return nil }
         return Reading(text: text.replacingOccurrences(of: "\u{FFFD}", with: "·"), speed: Int((1_200 / unit).rounded()),
                        whole: words.filter { $0.whole && !$0.text.contains("\u{FFFD}") }.map(\.text))

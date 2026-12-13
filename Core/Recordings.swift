@@ -1,0 +1,213 @@
+import AVFoundation
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
+
+/// One stretch of sound, or one picture, with everything known about it when it was received.
+struct Recording: Identifiable, Codable, Equatable {
+    enum Kind: String, Codable { case chatter, visit, live, picture }
+    var id = UUID()
+    var kind: Kind
+    var hz: Double
+    var mode: Mode
+    var name: String
+    var station: String?
+    var band: String
+    var category: Category
+    var start: Date
+    var seconds: Double
+    var snr: Float
+    /// How many separate transmissions it holds.
+    var parts = 1
+    /// How sure the Mac is that somebody speaks, 0 to 1.
+    var speech: Float?
+    var text: String?
+    /// Kept in the library, never deleted automatically.
+    var saved = false
+    /// Played at least once, like an opened letter.
+    var heard = false
+    var note: String?
+
+    var title: String { station ?? name }
+    var file: String { "\(id.uuidString).\(kind == .picture ? "png" : "m4a")" }
+}
+
+/// Keeps recordings as files with a list beside them. Those not saved to the library go after some days.
+final class RecordingStore {
+    static let rate = LoopStore.rate
+    /// For signals that are always there, such as broadcasters, only the newest are worth keeping.
+    static let perSignal = 12
+
+    private let folder: URL, library: URL
+    private let queue = DispatchQueue(label: "recordings", qos: .utility)
+    private let lock = NSLock()
+    private var all: [Recording] = []
+    var days = 1
+    /// Called on a background queue whenever the list changed.
+    var changed: ([Recording]) -> Void = { _ in }
+
+    init(folder: URL) {
+        self.folder = folder.appending(path: "Recordings")
+        library = folder.appending(path: "Library")
+        for f in [self.folder, library] { try? FileManager.default.createDirectory(at: f, withIntermediateDirectories: true) }
+        all = ((try? JSONDecoder().decode([Recording].self, from: Data(contentsOf: list))) ?? []).filter { !$0.saved }
+        // Each saved recording has its own description next to it, so the library survives without the list.
+        for f in (try? FileManager.default.contentsOfDirectory(at: library, includingPropertiesForKeys: nil)) ?? [] where f.pathExtension == "json" {
+            if let data = try? Data(contentsOf: f), let r = try? Self.decoder.decode(Recording.self, from: data) { all.append(r) }
+        }
+        all = all.filter { FileManager.default.fileExists(atPath: url($0).path) }.sorted { $0.start > $1.start }
+    }
+
+    private var list: URL { folder.appending(path: "recordings.json") }
+    func url(_ r: Recording) -> URL { (r.saved ? library : folder).appending(path: r.file) }
+    var recordings: [Recording] { lock.withLock { all } }
+
+    private static let decoder: JSONDecoder = { let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601; return d }()
+    private static let encoder: JSONEncoder = { let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; e.outputFormatting = [.prettyPrinted, .sortedKeys]; return e }()
+
+    private func update(_ change: (inout [Recording]) -> Void) {
+        let now = lock.withLock { change(&all); return all }
+        if let data = try? JSONEncoder().encode(now.filter { !$0.saved }) { try? data.write(to: list, options: .atomic) }
+        changed(now)
+    }
+
+    func add(_ r: Recording, samples: [Int16]) {
+        queue.async { [self] in
+            do { try Self.write(samples, to: url(r), r) } catch { NSLog("Could not save a recording: \(error.localizedDescription)"); return }
+            insert(r)
+        }
+    }
+    func add(_ r: Recording, picture p: Picture) {
+        queue.async { [self] in
+            guard let image = p.image, let out = CGImageDestinationCreateWithURL(url(r) as CFURL, UTType.png.identifier as CFString, 1, nil) else { return }
+            CGImageDestinationAddImage(out, image, [kCGImagePropertyPNGDictionary: [kCGImagePropertyPNGTitle: Self.title(r), kCGImagePropertyPNGDescription: r.text ?? ""]] as CFDictionary)
+            if CGImageDestinationFinalize(out) { insert(r) }
+        }
+    }
+    /// Puts a copy of a finished sound file straight into the library.
+    func keep(_ file: URL, as r: Recording) {
+        queue.async { [self] in
+            var r = r
+            r.saved = true
+            do { try FileManager.default.copyItem(at: file, to: url(r)); try describe(r) } catch { NSLog("Could not save a recording: \(error.localizedDescription)"); return }
+            insert(r)
+        }
+    }
+    private func insert(_ r: Recording) {
+        update { $0.insert(r, at: $0.firstIndex { $0.start < r.start } ?? $0.count) }
+        tidy()
+    }
+
+    /// Deletes what is neither saved nor recent.
+    func tidy(now: Date = Date()) {
+        queue.async { [self] in
+            let limit = now.addingTimeInterval(-Double(days) * 86_400)
+            var seen: [String: Int] = [:]
+            let old = recordings.filter { r in
+                guard !r.saved else { return false }
+                if r.start < limit { return true }
+                guard r.kind == .visit else { return false }
+                let key = "\(Int(r.hz / 100))"
+                seen[key, default: 0] += 1
+                return seen[key]! > Self.perSignal
+            }
+            remove(old)
+        }
+    }
+    func delete(_ gone: [Recording]) { queue.async { [self] in remove(gone) } }
+    private func remove(_ gone: [Recording]) {
+        guard !gone.isEmpty else { return }
+        for r in gone {
+            try? FileManager.default.removeItem(at: url(r))
+            if r.saved { try? FileManager.default.removeItem(at: url(r).deletingPathExtension().appendingPathExtension("json")) }
+        }
+        let ids = Set(gone.map(\.id))
+        update { $0.removeAll { ids.contains($0.id) } }
+    }
+
+    func mark(_ some: [Recording], heard: Bool) {
+        let ids = Set(some.filter { $0.heard != heard }.map(\.id))
+        guard !ids.isEmpty else { return }
+        queue.async { [self] in
+            update { for i in $0.indices where ids.contains($0[i].id) { $0[i].heard = heard } }
+            for r in recordings where r.saved && ids.contains(r.id) { try? describe(r) }
+        }
+    }
+
+    private func describe(_ r: Recording) throws { try Self.encoder.encode(r).write(to: library.appending(path: "\(r.id.uuidString).json"), options: .atomic) }
+
+    /// Moves a recording into the library together with its description, or back.
+    func save(_ r: Recording, _ on: Bool, note: String? = nil) {
+        queue.async { [self] in
+            guard let old = recordings.first(where: { $0.id == r.id }) else { return }
+            var new = old
+            new.saved = on
+            if let note { new.note = note.isEmpty ? nil : note }
+            let description = library.appending(path: "\(r.id.uuidString).json")
+            do {
+                if old.saved != on { try FileManager.default.moveItem(at: url(old), to: url(new)) }
+                if on { try describe(new) } else { try? FileManager.default.removeItem(at: description) }
+            } catch { NSLog("Could not move a recording: \(error.localizedDescription)"); return }
+            update { if let i = $0.firstIndex(where: { $0.id == r.id }) { $0[i] = new } }
+        }
+    }
+
+    /// Bytes used by the library and by everything else.
+    func size() -> (saved: Int, other: Int) {
+        func sum(_ f: URL) -> Int {
+            ((try? FileManager.default.contentsOfDirectory(at: f, includingPropertiesForKeys: [.fileSizeKey])) ?? []).reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) }
+        }
+        return (sum(library), sum(folder))
+    }
+    var libraryFolder: URL { library }
+    /// Returns once everything asked for so far is done. For tests.
+    func wait() { for _ in 0..<2 { queue.sync {} } }      // the first round may have asked for tidying
+
+    static func title(_ r: Recording) -> String {
+        "\(megahertz(r.hz)) \(r.mode == .none ? "" : r.mode.title + " ")\(r.title), \(r.start.formatted(.iso8601))"
+    }
+
+    /// Writes an M4A that carries its own title and description, so they stay with it wherever it is sent.
+    private static func write(_ samples: [Int16], to url: URL, _ r: Recording) throws {
+        try? FileManager.default.removeItem(at: url)
+        let writer = try AVAssetWriter(outputURL: url, fileType: .m4a)
+        let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: rate, AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 40_000])
+        func item(_ id: AVMetadataIdentifier, _ text: String) -> AVMetadataItem {
+            let i = AVMutableMetadataItem()
+            i.identifier = id; i.value = text as NSString; i.extendedLanguageTag = "und"
+            return i
+        }
+        writer.metadata = [item(.iTunesMetadataSongName, title(r)), item(.iTunesMetadataArtist, r.title), item(.iTunesMetadataAlbum, "Band Atlas"),
+                           item(.iTunesMetadataUserComment, [r.band, "\(Int(r.snr)) dB above the noise", r.text, r.note].compactMap { $0 }.joined(separator: ". "))]
+        writer.add(input)
+        guard writer.startWriting() else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+        writer.startSession(atSourceTime: .zero)
+        let format = try CMAudioFormatDescription(audioStreamBasicDescription: .init(mSampleRate: rate, mFormatID: kAudioFormatLinearPCM, mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+                                                                                      mBytesPerPacket: 2, mFramesPerPacket: 1, mBytesPerFrame: 2, mChannelsPerFrame: 1, mBitsPerChannel: 16, mReserved: 0))
+        for start in stride(from: 0, to: samples.count, by: 24_000) {
+            let part = Array(samples[start..<min(samples.count, start + 24_000)]), bytes = part.count * 2
+            var block: CMBlockBuffer?
+            CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: bytes, blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: bytes, flags: 0, blockBufferOut: &block)
+            guard let block else { throw CocoaError(.fileWriteUnknown) }
+            _ = part.withUnsafeBytes { CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: bytes) }
+            var sample: CMSampleBuffer?
+            CMAudioSampleBufferCreateReadyWithPacketDescriptions(allocator: nil, dataBuffer: block, formatDescription: format, sampleCount: part.count,
+                                                                 presentationTimeStamp: CMTime(value: CMTimeValue(start), timescale: CMTimeScale(rate)), packetDescriptions: nil, sampleBufferOut: &sample)
+            while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.002) }
+            guard let sample, input.append(sample) else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+        }
+        input.markAsFinished()
+        let done = DispatchSemaphore(value: 0)
+        writer.finishWriting { done.signal() }
+        done.wait()
+        if writer.status != .completed { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+    }
+}
+
+extension Picture {
+    var image: CGImage? {
+        guard let data = CGDataProvider(data: Data(rgb) as CFData) else { return nil }
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 24, bytesPerRow: width * 3, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue), provider: data, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+    }
+}

@@ -336,3 +336,10 @@ int libusb_handle_events_timeout_completed(libusb_context *ctx, struct timeval *
     kern_return_t r = receive(h->port, ms);
     return r == MACH_MSG_SUCCESS || r == MACH_RCV_TIMED_OUT ? OK : ERR_IO;
 }
+
+int airspy_is_plugged_in(void) {
+    libusb_device **list = NULL;
+    ssize_t n = libusb_get_device_list(NULL, &list);
+    if (n >= 0 && list) libusb_free_device_list(list, 1);
+    return n > 0;
+}

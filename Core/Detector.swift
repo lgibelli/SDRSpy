@@ -109,7 +109,10 @@ struct Detector {
     }
 
     private func make(_ hz: Double, _ snr: Float, _ band: Band?, _ mark: BandPlan.Landmark?, bare: Bool, tolerance: Double) -> Detection {
-        Detection(hz: mark?.hz ?? hz, mode: mark?.mode ?? band?.mode ?? .am, name: mark?.name ?? band?.name ?? "Unknown",
+        if let mark, mark.needsProof {
+            return Detection(hz: mark.hz, mode: mark.mode, name: "Noise, or \(mark.name)", band: band?.name ?? "Time signals", category: .other, snr: snr, bare: bare, tolerance: tolerance)
+        }
+        return Detection(hz: mark?.hz ?? hz, mode: mark?.mode ?? band?.mode ?? .am, name: mark?.name ?? band?.name ?? "Unknown",
                   band: band?.name ?? "Time signals", category: bare && mark == nil ? .other : mark?.category ?? band?.category ?? .other,
                   snr: snr, bare: bare, tolerance: tolerance)
     }

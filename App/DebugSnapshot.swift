@@ -7,10 +7,12 @@ enum DebugSnapshot {
     static func startIfAsked() {
         guard UserDefaults.standard.bool(forKey: "snapshot") else { return }
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
-            guard let view = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil })?.contentView?.superview,
-                  let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
-            view.cacheDisplay(in: view.bounds, to: rep)
-            try? rep.representation(using: .png, properties: [:])?.write(to: URL.temporaryDirectory.appending(path: "window.png"))
+            for window in NSApp.windows where window.isVisible {
+                guard let view = window.contentView?.superview, view.bounds.width > 400, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { continue }
+                view.cacheDisplay(in: view.bounds, to: rep)
+                let name = window.title.contains("Settings") ? "settings.png" : "window.png"
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL.temporaryDirectory.appending(path: name))
+            }
         }
     }
 }

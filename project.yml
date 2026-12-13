@@ -8,16 +8,23 @@ settings:
     SWIFT_OPTIMIZATION_LEVEL: "-O"          # signal processing is unusably slow unoptimised
     GCC_OPTIMIZATION_LEVEL: "2"
     SWIFT_OBJC_BRIDGING_HEADER: USB/Bridging.h
-    HEADER_SEARCH_PATHS: $(SRCROOT)/Vendor/airspyhf/include
+    HEADER_SEARCH_PATHS: [$(SRCROOT)/Vendor/airspyhf/include, $(SRCROOT)/Vendor/ft8_lib, $(SRCROOT)/Vendor/rnnoise/include]
     LIBRARY_SEARCH_PATHS: $(SRCROOT)/Vendor/airspyhf
     OTHER_LDFLAGS: [-lairspyhf, -framework, IOKit]
     ARCHS: arm64
     CODE_SIGN_IDENTITY: "-"
   configs:
     Release: { CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO }   # no debugger access in release builds
+targetTemplates:
+  Libraries:                                  # other people's code, compiled as it is
+    sources:
+      - { path: Vendor/ft8_lib/ft8, compilerFlags: [-w] }
+      - { path: Vendor/rnnoise/src, compilerFlags: [-w, -DUSE_WEIGHTS_FILE] }
+      - { path: Vendor/rnnoise/weights.bin, buildPhase: resources }
 targets:
   BandAtlas:
     type: application
+    templates: [Libraries]
     platform: macOS
     sources:
       - App
@@ -46,6 +53,7 @@ targets:
         NSHumanReadableCopyright: "Copyright 2026 The Band Atlas authors. Apache License 2.0."
   CoreTests:
     type: bundle.unit-test
+    templates: [Libraries]
     platform: macOS
     sources: [Tests, Core, USB]
     settings:

@@ -1,4 +1,4 @@
-import Foundation
+import AVFoundation
 
 /// Delivers samples at `Rate.radio` around a chosen frequency.
 protocol RadioSource: AnyObject {
@@ -18,7 +18,7 @@ enum RadioError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notFound: "No Airspy HF+ found. Plug it in, or try the demo."
-        case .busy: "The Airspy is plugged in but won’t open. Quit any other radio app that is using it."
+        case .busy: "Another program is using the Airspy. Quit it, and Band Atlas starts by itself."
         }
     }
 }
@@ -33,7 +33,7 @@ final class AirspySource: RadioSource {
     static var isConnected: Bool { airspyhf_list_devices(nil, 0) > 0 }
 
     /// What the receiver can really hear. Outside this it reports success but stays where it was.
-    static let coverage = [60_000.0...31_000_000.0, 60_000_000.0...260_000_000.0]
+    static let coverage = [9_000.0...31_000_000.0, 60_000_000.0...260_000_000.0]
     static func covers(_ hz: Double) -> Bool { coverage.contains { $0.contains(hz) } }
 
     func tuneToSensors(converted: Double?) -> Bool {
@@ -44,7 +44,7 @@ final class AirspySource: RadioSource {
     static func reachesSensors(converted hz: Double) -> Bool { covers(hz - 100_000) && covers(hz + PulseCatcher.offset) }
 
     init() throws {
-        guard Self.isConnected else { throw RadioError.notFound }
+        guard Self.isConnected else { throw airspy_is_plugged_in() == 1 ? RadioError.busy : .notFound }
         guard airspyhf_open(&device) == 0 else { throw RadioError.busy }
         airspyhf_set_samplerate(device, UInt32(Rate.radio))
         airspyhf_set_hf_agc(device, 1)
@@ -99,26 +99,34 @@ final class AirspySource: RadioSource {
 final class DemoSource: RadioSource {
     struct Station { var hz: Double; var mode: Mode; var level: Float; var tone: Double; var every = 0.0; var lasts = 0.0
         /// RDS name for FM; Morse for CW, and for AM a keyed 1020 Hz tone.
-        var name = ""; var text = "" }
+        var name = ""; var text = ""
+        /// Spoken instead of the tone.
+        var speech = ""
+        var data: DemoData?
+    }
 
     let title = "Demo"
     static let stations: [Station] = [
         .init(hz: 999_000, mode: .am, level: -45, tone: 440), .init(hz: 1_215_000, mode: .am, level: -62, tone: 330),
-        .init(hz: 6_070_000, mode: .am, level: -50, tone: 523), .init(hz: 7_074_000, mode: .usb, level: -70, tone: 1_450),
+        .init(hz: 6_070_000, mode: .am, level: -50, tone: 523), .init(hz: 7_074_000, mode: .usb, level: -70, tone: 0, data: .ft8),
         .init(hz: 7_125_000, mode: .lsb, level: -65, tone: 900, every: 20, lasts: 12), .init(hz: 9_420_000, mode: .am, level: -55, tone: 392),
-        .init(hz: 14_250_000, mode: .usb, level: -68, tone: 800, every: 15, lasts: 10), .init(hz: 14_074_000, mode: .usb, level: -72, tone: 1_200),
+        .init(hz: 14_250_000, mode: .usb, level: -68, tone: 800, every: 15, lasts: 10), .init(hz: 14_074_000, mode: .usb, level: -72, tone: 0, data: .ft8),
+        .init(hz: 14_230_000, mode: .usb, level: -70, tone: 0, data: .picture), .init(hz: 144_800_000, mode: .nfm, level: -68, tone: 0, data: .packet), .init(hz: 77_500, mode: .cw, level: -60, tone: 0, data: .clock),
         .init(hz: 88_500_000, mode: .wfm, level: -48, tone: 440, name: "DEMO ONE", text: "This station is made up"), .init(hz: 91_200_000, mode: .wfm, level: -55, tone: 587, name: "Atlas FM", text: "Still not a real station"),
         .init(hz: 99_800_000, mode: .wfm, level: -40, tone: 659, name: "Fake Hit", text: "Now playing: a sine wave"), .init(hz: 104_400_000, mode: .wfm, level: -52, tone: 494, name: "NoRadio"),
         .init(hz: 14_030_000, mode: .cw, level: -70, tone: 0, text: "CQ CQ DE DEMO DEMO K   "),
-        .init(hz: 113_400_000, mode: .am, level: -60, tone: 1_020, text: "DMO       "),
-        .init(hz: 124_350_000, mode: .am, level: -70, tone: 700, every: 25, lasts: 8),
-        .init(hz: 145_650_000, mode: .nfm, level: -66, tone: 600, every: 18, lasts: 12), .init(hz: 145_725_000, mode: .nfm, level: -74, tone: 500),
+        .init(hz: 113_400_000, mode: .am, level: -60, tone: 1_020, text: "DMO       ", data: .beacon(bearing: 63)),
+        .init(hz: 124_350_000, mode: .am, level: -70, tone: 700, every: 25, lasts: 8, speech: "This is a demonstration. Nobody is flying anywhere, and this tower does not exist."),
+        .init(hz: 145_650_000, mode: .nfm, level: -66, tone: 600, every: 18, lasts: 9, speech: "Hello from the demo repeater. This conversation is made up by your Mac, over."),
+        .init(hz: 156_800_000, mode: .nfm, level: -64, tone: 600, every: 31, lasts: 8, speech: "All ships, all ships. This is only a demonstration. There is no sea behind this message."),
+        .init(hz: 145_725_000, mode: .nfm, level: -74, tone: 500),
     ]
     private var centre = 100e6
     private var clock = 0.0
     private var phases = [Double](repeating: 0, count: stations.count)
     private static let rds = stations.map { $0.name.isEmpty ? [] : RDS.transmission(programme: 0xF000, name: $0.name, text: $0.text) }
     private static let keying = stations.map { $0.text.isEmpty || $0.mode == .wfm ? [] : Morse.keying($0.text) }
+    private static let noise: [Float] = (0..<400_000).map { _ in .random(in: -6e-5...6e-5) + .random(in: -6e-5...6e-5) }
     private let realtime: Bool
     private var started = Date()
     private var delivered = 0.0
@@ -158,17 +166,26 @@ final class DemoSource: RadioSource {
     func read() -> IQ? {
         let n = Rate.block
         var x = IQ(re: [Float](repeating: 0, count: n), im: [Float](repeating: 0, count: n))
-        let noise: Float = 6e-5
-        for i in 0..<n { x.re[i] = .random(in: -noise...noise) + .random(in: -noise...noise); x.im[i] = .random(in: -noise...noise) + .random(in: -noise...noise) }
+        let from = Int.random(in: 0..<(Self.noise.count - 2 * n))
+        for i in 0..<n { x.re[i] = Self.noise[from + i]; x.im[i] = Self.noise[from + n + i] }
         for (k, s) in Self.stations.enumerated() where abs(s.hz - centre) < Rate.radio / 2 - 80_000 {
-            if s.every > 0, clock.truncatingRemainder(dividingBy: s.every) > s.lasts { continue }
+            let into = s.every > 0 ? clock.truncatingRemainder(dividingBy: s.every) : 0
+            if into > s.lasts { continue }
+            let data = s.data?.block(at: started.timeIntervalSince1970 + delivered)
+            let speech = s.speech.isEmpty ? [] : DemoVoice.shared.sound(s.speech)
             let rds = Self.rds[k], keying = Self.keying[k]
             let a = pow(10, s.level / 20), offset = 2 * Double.pi * (s.hz - centre) / Rate.radio
             for i in 0..<n {
                 let t = clock + Double(i) / Rate.radio
-                let audio = sin(2 * .pi * s.tone * t) * (0.6 + 0.4 * sin(2 * .pi * 3 * t))
+                let audio: Double
+                if speech.isEmpty { audio = sin(2 * .pi * s.tone * t) * (0.6 + 0.4 * sin(2 * .pi * 3 * t)) } else {
+                    let at = (into - 0.3 + Double(i) / Rate.radio) * DemoVoice.rate, j = Int(at)
+                    audio = at > 0 && j + 1 < speech.count ? Double(speech[j]) + (at - Double(j)) * Double(speech[j + 1] - speech[j]) : 0
+                }
                 var amp = a, step = offset
+                if let data { amp *= data[i].level; step += data[i].turn / Rate.radio }
                 switch s.mode {
+                case .usb where s.data != nil, .nfm where s.data != nil, .cw where s.data != nil: break
                 case .wfm:
                     step += 2 * .pi * 50_000 * audio / Rate.radio
                     if !rds.isEmpty {
@@ -196,4 +213,118 @@ final class DemoSource: RadioSource {
     }
 
     func close() {}
+}
+
+/// Digital transmissions for the demo. Callsigns starting with Q belong to no country, and the positions are in the empty ocean at 0° north, 0° east.
+enum DemoData: Equatable {
+    case ft8, picture, packet, clock
+    case beacon(bearing: Double)
+
+    /// Strength, and change of phase in radians per second, for a block that begins at a moment of UTC.
+    func block(at utc: Double) -> [(level: Float, turn: Double)] {
+        // Looked up once here, because the loop below runs 768,000 times a second.
+        let bits = self == .clock ? TimeSignal.bits(for: Int((utc + 0.005) / 60) + 1) : []
+        return (0..<Rate.block).map { wave(at: utc + Double($0) / Rate.radio, bits) }
+    }
+    private func wave(at utc: Double, _ bits: [Int]) -> (level: Float, turn: Double) {
+        switch self {
+        case .ft8:
+            let slots = Self.slots, t = utc.truncatingRemainder(dividingBy: 15) - 0.5
+            return Self.pick(slots[Int(utc / 15) % slots.count], t * Self.rate)
+        case .picture:
+            let p = Self.card
+            return Self.pick(p, utc.truncatingRemainder(dividingBy: 50) * Self.rate)
+        case .packet:
+            let t = utc.truncatingRemainder(dividingBy: 7) * Rate.audio, x = Self.packets[Int(utc / 7) % Self.packets.count]
+            return Int(t) < x.count ? (1, 2 * .pi * 3_000 * Double(x[Int(t)])) : (0, 0)
+        case .clock:
+            let second = Int(utc) % 60, part = utc - utc.rounded(.down)
+            let one = second < 59 && bits[second] == 1
+            return (second < 59 && part < (one ? 0.2 : 0.1) ? 0.15 : 1, 0)
+        case .beacon(let bearing):
+            let t = utc.truncatingRemainder(dividingBy: 1), a = 2 * .pi * 30 * t
+            return (Float(1 + 0.3 * cos(a - bearing * .pi / 180) + 0.3 * cos(2 * .pi * 9_960 * t + 16 * sin(a))), 0)
+        }
+    }
+
+    /// Upper sideband as strength and turning speed, so that it can be mixed to any frequency.
+    private static func pick(_ w: [(level: Float, turn: Double)], _ at: Double) -> (level: Float, turn: Double) { at >= 0 && Int(at) < w.count ? w[Int(at)] : (0, 0) }
+    private static let rate = 8_000.0
+    private static func sideband(_ audio: [Float], rate from: Double) -> [(level: Float, turn: Double)] {
+        // Turned down by 1.6 kHz and filtered, only one side of the spectrum is left.
+        let by = Int(from / rate), block = 480, mixer = Mixer(shift: 1_600, rate: from), taps = lowpass(cutoff: 1_450, rate: from, taps: 40 * by + 1)
+        let filters = (FIR(taps, by: by), FIR(taps, by: by))
+        var re: [Float] = [], im: [Float] = [], last = 0.0
+        for at in stride(from: 0, through: audio.count - block, by: block) {
+            let z = mixer(IQ(re: Array(audio[at..<(at + block)]), im: [Float](repeating: 0, count: block)))
+            re += filters.0(z.re); im += filters.1(z.im)
+        }
+        return re.indices.map { i in
+            let angle = Double(atan2(im[i], re[i])), step = remainder(angle - last, 2 * .pi)
+            last = angle
+            return (2 * (re[i] * re[i] + im[i] * im[i]).squareRoot(), step * rate + 2 * .pi * 1_600)
+        }
+    }
+
+    private static let slots: [[(level: Float, turn: Double)]] = [
+        [("CQ Q1DEM JJ00", 740, 1), ("CQ DX Q4FUN JJ11", 1_310, 0.5), ("Q2TOY Q5TRY -14", 1_890, 0.3), ("CQ Q9NIL IJ99", 2_360, 0.2)],
+        [("Q1DEM Q3NOT JJ01", 1_020, 0.7), ("Q4FUN Q6YET IJ90", 1_560, 0.35), ("Q5TRY Q2TOY R-09", 2_130, 0.3)],
+        [("Q3NOT Q1DEM -07", 740, 1), ("Q6YET Q4FUN -11", 1_310, 0.5), ("Q2TOY Q5TRY RR73", 1_890, 0.3), ("CQ Q9NIL IJ99", 2_360, 0.2)],
+        [("Q1DEM Q3NOT R-12", 1_020, 0.7), ("Q4FUN Q6YET R-16", 1_560, 0.35), ("CQ Q8VOX JJ22", 2_600, 0.25)],
+        [("Q3NOT Q1DEM RR73", 740, 1), ("Q6YET Q4FUN RR73", 1_310, 0.5), ("CQ Q9NIL IJ99", 2_360, 0.2)],
+        [("Q1DEM Q3NOT 73", 1_020, 0.7), ("CQ Q8VOX JJ22", 2_600, 0.25), ("CQ Q2TOY JJ10", 1_700, 0.4)],
+    ].map { (slot: [(String, Double, Float)]) in
+        var mix = [Float](repeating: 0, count: Int(rate * 13))
+        for (text, hz, level) in slot { for (i, v) in FT8.sound(text, hz: hz).enumerated() where i < mix.count { mix[i] += v * level * 0.5 } }
+        return sideband(mix, rate: FT8.rate)
+    }
+    private static let packets: [[Float]] = [
+        Packet.frame(from: "Q1DEM-9", to: "APRS", via: ["WIDE1-1"], info: "!0000.20N/00000.40E>090/036Made-up car, driving on water"),
+        Packet.frame(from: "Q3NOT-13", to: "APRS", info: "!0001.00S/00002.00W_220/004g005t071r000p000P000h64b10132"),
+        Packet.frame(from: "Q1DEM-9", to: "APRS", info: ":Q3NOT    :Is there anybody out there?{7"),
+    ].map { Packet.sound($0) }
+    /// A test card: evening sky over the sea, with an antenna.
+    private static let card = sideband(SSTV.sound(SSTV.formats.first { $0.name == "Robot 36" }!) { x, y in
+        let u = Double(x), v = Double(y), sun = hypot(u - 218, v - 128)
+        if abs(u - 90) < 2 && v > 40 && v < 196 || abs(v - 58) < 1.5 && abs(u - 90) < 44 || abs(v - 82) < 1.5 && abs(u - 90) < 32 || abs(v - 106) < 1.5 && abs(u - 90) < 22 { return (24, 22, 40) }
+        if v > 190 - 14 * exp(-pow((u - 90) / 60, 2)) { return (30, 44, 48) }
+        if v > 156 { let glint = exp(-pow((u - 218) / (10 + (v - 156)), 2)) * (sin(v * 1.9) > 0 ? 1 : 0.35); return (28 + 220 * glint, 70 + 110 * glint, 120 + 10 * glint) }
+        if sun < 30 { return (255, 226, 130) }
+        let k = v / 156
+        return (60 + 190 * k, 70 + 85 * k, 140 - 45 * k)
+    }, rate: Rate.audio)
+}
+
+/// Lines for the demo, spoken by the Mac itself.
+final class DemoVoice {
+    static let shared = DemoVoice()
+    static let rate = 24_000.0
+    private let synthesizer = AVSpeechSynthesizer(), lock = NSLock()
+    private var sounds: [String: [Float]] = [:], asked = Set<String>()
+
+    /// Empty until the voice is ready, which takes a moment the first time.
+    func sound(_ text: String) -> [Float] {
+        lock.lock()
+        defer { lock.unlock() }
+        if let s = sounds[text] { return s }
+        if asked.insert(text).inserted { DispatchQueue.main.async { self.speak(text) } }
+        return []
+    }
+
+    private func speak(_ text: String) {
+        let words = AVSpeechUtterance(string: text)
+        words.voice = AVSpeechSynthesisVoice(language: "en-GB") ?? AVSpeechSynthesisVoice(language: "en-US")
+        var all: [Float] = []
+        synthesizer.write(words) { [weak self] buffer in
+            guard let self, let b = buffer as? AVAudioPCMBuffer else { return }
+            if b.frameLength > 0 {
+                let n = Int(b.frameLength), step = b.format.sampleRate / Self.rate, m = Int(Double(n) / step)
+                func at(_ i: Int) -> Float { b.floatChannelData.map { $0[0][min(i, n - 1)] } ?? b.int16ChannelData.map { Float($0[0][min(i, n - 1)]) / 32_768 } ?? 0 }
+                all += (0..<m).map { let x = Double($0) * step, i = Int(x); return at(i) + Float(x - Double(i)) * (at(i + 1) - at(i)) }
+            } else if !all.isEmpty {
+                let top = all.reduce(Float(0.01)) { max($0, abs($1)) }
+                lock.withLock { self.sounds[text] = all.map { $0 / top * 0.9 } }
+            }
+        }
+    }
 }
