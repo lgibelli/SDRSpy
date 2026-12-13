@@ -8,6 +8,9 @@ protocol RadioSource: AnyObject {
     /// The next `Rate.block` samples, or nil once the radio is gone.
     func read() -> IQ?
     func close()
+    /// Tunes so that 433.92 MHz arrives `PulseCatcher.offset` below the centre. False if it can't be reached.
+    /// `converted` is where an external converter puts that frequency.
+    func tuneToSensors(converted: Double?) -> Bool
 }
 
 enum RadioError: LocalizedError {
@@ -32,6 +35,13 @@ final class AirspySource: RadioSource {
     /// What the receiver can really hear. Outside this it reports success but stays where it was.
     static let coverage = [60_000.0...31_000_000.0, 60_000_000.0...260_000_000.0]
     static func covers(_ hz: Double) -> Bool { coverage.contains { $0.contains(hz) } }
+
+    func tuneToSensors(converted: Double?) -> Bool {
+        guard let converted, Self.reachesSensors(converted: converted) else { return false }
+        tune(converted + PulseCatcher.offset)
+        return true
+    }
+    static func reachesSensors(converted hz: Double) -> Bool { covers(hz - 100_000) && covers(hz + PulseCatcher.offset) }
 
     init() throws {
         guard Self.isConnected else { throw RadioError.notFound }
@@ -87,7 +97,9 @@ final class AirspySource: RadioSource {
 
 /// A made-up but lively radio world, for trying the app without a receiver and for tests.
 final class DemoSource: RadioSource {
-    struct Station { var hz: Double; var mode: Mode; var level: Float; var tone: Double; var every = 0.0; var lasts = 0.0 }
+    struct Station { var hz: Double; var mode: Mode; var level: Float; var tone: Double; var every = 0.0; var lasts = 0.0
+        /// RDS name for FM; Morse for CW, and for AM a keyed 1020 Hz tone.
+        var name = ""; var text = "" }
 
     let title = "Demo"
     static let stations: [Station] = [
@@ -95,14 +107,18 @@ final class DemoSource: RadioSource {
         .init(hz: 6_070_000, mode: .am, level: -50, tone: 523), .init(hz: 7_074_000, mode: .usb, level: -70, tone: 1_450),
         .init(hz: 7_125_000, mode: .lsb, level: -65, tone: 900, every: 20, lasts: 12), .init(hz: 9_420_000, mode: .am, level: -55, tone: 392),
         .init(hz: 14_250_000, mode: .usb, level: -68, tone: 800, every: 15, lasts: 10), .init(hz: 14_074_000, mode: .usb, level: -72, tone: 1_200),
-        .init(hz: 88_500_000, mode: .wfm, level: -48, tone: 440), .init(hz: 91_200_000, mode: .wfm, level: -55, tone: 587),
-        .init(hz: 99_800_000, mode: .wfm, level: -40, tone: 659), .init(hz: 104_400_000, mode: .wfm, level: -52, tone: 494),
+        .init(hz: 88_500_000, mode: .wfm, level: -48, tone: 440, name: "DEMO ONE", text: "This station is made up"), .init(hz: 91_200_000, mode: .wfm, level: -55, tone: 587, name: "Atlas FM", text: "Still not a real station"),
+        .init(hz: 99_800_000, mode: .wfm, level: -40, tone: 659, name: "Fake Hit", text: "Now playing: a sine wave"), .init(hz: 104_400_000, mode: .wfm, level: -52, tone: 494, name: "NoRadio"),
+        .init(hz: 14_030_000, mode: .cw, level: -70, tone: 0, text: "CQ CQ DE DEMO DEMO K   "),
+        .init(hz: 113_400_000, mode: .am, level: -60, tone: 1_020, text: "DMO       "),
         .init(hz: 124_350_000, mode: .am, level: -70, tone: 700, every: 25, lasts: 8),
         .init(hz: 145_650_000, mode: .nfm, level: -66, tone: 600, every: 18, lasts: 12), .init(hz: 145_725_000, mode: .nfm, level: -74, tone: 500),
     ]
     private var centre = 100e6
     private var clock = 0.0
     private var phases = [Double](repeating: 0, count: stations.count)
+    private static let rds = stations.map { $0.name.isEmpty ? [] : RDS.transmission(programme: 0xF000, name: $0.name, text: $0.text) }
+    private static let keying = stations.map { $0.text.isEmpty || $0.mode == .wfm ? [] : Morse.keying($0.text) }
     private let realtime: Bool
     private var started = Date()
     private var delivered = 0.0
@@ -110,6 +126,34 @@ final class DemoSource: RadioSource {
     init(realtime: Bool = true) { self.realtime = realtime }
 
     func tune(_ hz: Double) { centre = hz; started = Date(); delivered = 0 }
+    func tuneToSensors(converted: Double?) -> Bool { tune(433.92e6 + PulseCatcher.offset); return true }
+
+    private struct DemoSensor { var every: Double, level: Float, offset: Double; var pulses: (Double) -> [Pulse] }
+    private static let sensors: [DemoSensor] = [
+        .init(every: 9, level: -52, offset: 12_000) { Sensors.nexus(id: 142, channel: 1, temperature: 21.3 + 0.2 * sin($0 / 60), humidity: 46) },
+        .init(every: 13, level: -66, offset: -31_000) { Sensors.prologue(id: 57, channel: 2, temperature: 0.4 + 0.3 * sin($0 / 80), humidity: 88) },
+        .init(every: 17, level: -60, offset: 5_000) { Sensors.lacrosse(id: 201, channel: 1, temperature: 6.8 + 0.2 * sin($0 / 50), humidity: 71) },
+    ]
+    private static let lengths = sensors.map { $0.pulses(0).reduce(0) { $0 + $1.on + $1.off } * 1.2 / 1e6 }
+
+    /// Adds the sensors' on-off bursts to what is received around 433.92 MHz.
+    private func addSensors(_ x: inout IQ) {
+        for (k, s) in Self.sensors.enumerated() {
+            let round = ((clock - 1.5 - Double(k) * 2) / s.every).rounded(.down), begin = 1.5 + Double(k) * 2 + round * s.every
+            guard round >= 0, clock - begin < Self.lengths[k] else { continue }
+            let a = pow(10, s.level / 20), step = 2 * Double.pi * (433.92e6 + s.offset - centre) / Rate.radio
+            var edge = begin
+            for p in s.pulses(round * s.every) {
+                let from = max(0, Int((edge - clock) * Rate.radio)), to = min(x.count, Int((edge + p.on / 1e6 - clock) * Rate.radio))
+                for i in stride(from: from, to: to, by: 1) {
+                    let phase = step * ((clock - begin) * Rate.radio + Double(i))
+                    x.re[i] += a * Float(cos(phase)); x.im[i] += a * Float(sin(phase))
+                }
+                edge += (p.on + p.off) / 1e6
+                if edge > clock + 0.01 { break }
+            }
+        }
+    }
 
     func read() -> IQ? {
         let n = Rate.block
@@ -118,15 +162,23 @@ final class DemoSource: RadioSource {
         for i in 0..<n { x.re[i] = .random(in: -noise...noise) + .random(in: -noise...noise); x.im[i] = .random(in: -noise...noise) + .random(in: -noise...noise) }
         for (k, s) in Self.stations.enumerated() where abs(s.hz - centre) < Rate.radio / 2 - 80_000 {
             if s.every > 0, clock.truncatingRemainder(dividingBy: s.every) > s.lasts { continue }
+            let rds = Self.rds[k], keying = Self.keying[k]
             let a = pow(10, s.level / 20), offset = 2 * Double.pi * (s.hz - centre) / Rate.radio
             for i in 0..<n {
                 let t = clock + Double(i) / Rate.radio
                 let audio = sin(2 * .pi * s.tone * t) * (0.6 + 0.4 * sin(2 * .pi * 3 * t))
                 var amp = a, step = offset
                 switch s.mode {
-                case .wfm: step += 2 * .pi * 50_000 * audio / Rate.radio
+                case .wfm:
+                    step += 2 * .pi * 50_000 * audio / Rate.radio
+                    if !rds.isEmpty {
+                        let bit = t * RDS.bitRate, sign = rds[Int(bit) % rds.count] == 1 ? 1.0 : -1
+                        step += 2 * .pi * 4_000 * sign * sin(2 * .pi * (bit - bit.rounded(.down))) * sin(2 * .pi * 57_000 * t) / Rate.radio
+                    }
                 case .nfm: step += 2 * .pi * 2_500 * audio / Rate.radio
+                case .am where !keying.isEmpty: amp *= Float(1 + (keying[Int(t / 0.15) % keying.count] ? 0.1 * sin(2 * .pi * s.tone * t) : 0))
                 case .am: amp *= Float(1 + 0.6 * audio)
+                case .cw: if !keying.isEmpty, !keying[Int(t / 0.06) % keying.count] { amp = 0 }
                 case .usb: step += 2 * .pi * s.tone / Rate.radio
                 case .lsb: step -= 2 * .pi * s.tone / Rate.radio
                 default: break
@@ -136,6 +188,7 @@ final class DemoSource: RadioSource {
             }
             phases[k].formTruncatingRemainder(dividingBy: 2 * .pi)
         }
+        if abs(centre - 433.92e6) < 300_000 { addSensors(&x) }
         clock += Double(n) / Rate.radio
         delivered += Double(n) / Rate.radio
         if realtime { Thread.sleep(forTimeInterval: max(0, delivered - Date().timeIntervalSince(started))) }

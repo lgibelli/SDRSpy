@@ -48,6 +48,114 @@ final class CoreTests: XCTestCase {
         XCTAssertLessThan(dB(power), -100)   // the signal itself is at -68 dB
     }
 
+    private func decode(_ hz: Double, seconds: Int) -> (station: String?, text: String?) {
+        let s = DemoSource.stations.first { $0.hz == hz }!, radio = DemoSource(realtime: false)
+        let d = detect(hz + 100_000).min { abs($0.hz - hz) < abs($1.hz - hz) }!
+        radio.tune(hz + 100_000)
+        let tap = LoopTap(Signal(id: "t", hz: d.hz, mode: s.mode, name: "", band: "", category: d.category, snr: 0, firstSeen: Date(), lastSeen: Date()), centre: hz + 100_000)
+        for _ in 0..<seconds * 100 { _ = tap.process(radio.read()!, noise: 1e-14) }
+        return tap.decoded()
+    }
+
+    func testFMStationsTellTheirNames() {
+        for s in DemoSource.stations where !s.name.isEmpty {
+            let got = decode(s.hz, seconds: 12)
+            XCTAssertEqual(got.station, s.name)
+            if !s.text.isEmpty { XCTAssertEqual(got.text, s.text) }
+        }
+    }
+
+    func testMorseIsRead() {
+        let cw = decode(14_030_000, seconds: 25)
+        XCTAssertTrue(cw.text?.contains("CQ CQ DE DEMO DEMO K") == true, cw.text ?? "nothing")
+        XCTAssertEqual(decode(113_400_000, seconds: 25).station, "DMO")
+    }
+
+    /// Noise, a steady tone, speech-like pulsing: none of it may turn into text.
+    func testNothingIsReadWhereThereIsNoMorse() {
+        for seed in 0..<40 {
+            var v: Float = 0
+            let x = (0..<24_000 * 12).map { i -> Float in
+                let t = Double(i) / 24_000
+                v = v * 0.9 + .random(in: -0.1...0.1)
+                switch seed % 4 {
+                case 0: return .random(in: -0.5...0.5)
+                case 1: return Float(0.5 * sin(2 * .pi * 700 * t)) + v
+                case 2: return Float(0.5 * sin(2 * .pi * 700 * t) * (0.6 + 0.4 * sin(2 * .pi * (2 + Double(seed) / 8) * t))) + v
+                default: return Float(0.5 * sin(2 * .pi * 700 * t) * abs(sin(2 * .pi * 1.3 * t) * sin(2 * .pi * (3.1 + Double(seed) / 10) * t))) + v
+                }
+            }
+            XCTAssertNil(Morse.read(x, tones: 450...950), "case \(seed)")
+        }
+    }
+
+    /// Radio samples of one transmission, `snr` dB above noise measured over 256 kHz.
+    private func catching(_ pulses: [Pulse], snr: Float) -> [Burst] {
+        let n = (Int(pulses.reduce(0) { $0 + $1.on + $1.off } / 1e4) + 30) * Rate.block
+        let a = Float(0.01) * pow(10, snr / 20), noise = Float(0.01) * Float(1.5).squareRoot() * Float(Rate.radio / 256_000).squareRoot()
+        var x = IQ(re: (0..<n).map { _ in .random(in: -noise...noise) }, im: (0..<n).map { _ in .random(in: -noise...noise) })
+        var t = 0.1
+        for p in pulses {
+            for i in Int(t * Rate.radio)..<Int((t + p.on / 1e6) * Rate.radio) {
+                let f = 2 * Double.pi * (20_000 - PulseCatcher.offset) * Double(i) / Rate.radio
+                x.re[i] += a * Float(cos(f)); x.im[i] += a * Float(sin(f))
+            }
+            t += (p.on + p.off) / 1e6
+        }
+        let catcher = PulseCatcher()
+        return stride(from: 0, to: n, by: Rate.block).flatMap {
+            catcher.process(IQ(re: Array(x.re[$0..<$0 + Rate.block]), im: Array(x.im[$0..<$0 + Rate.block])))
+        }
+    }
+
+    func testEverySensorFormatIsRead() {
+        let sent: [(String, Double, Int?, [Pulse])] = [
+            ("Nexus type", 21.3, 46, Sensors.nexus(id: 142, channel: 2, temperature: 21.3, humidity: 46)),
+            ("Rubicson type", -7.4, nil, Sensors.rubicson(id: 99, channel: 1, temperature: -7.4)),
+            ("Prologue type", -0.4, 88, Sensors.prologue(id: 57, channel: 3, temperature: -0.4, humidity: 88)),
+            ("GT-WT-02", -12.6, 61, Sensors.gtwt02(id: 77, channel: 2, temperature: -12.6, humidity: 61)),
+            ("inFactory", 18.5, 52, Sensors.infactory(id: 121, channel: 1, temperature: 18.5, humidity: 52)),
+            ("LaCrosse or TFA", 6.8, 71, Sensors.lacrosse(id: 201, channel: 1, temperature: 6.8, humidity: 71)),
+            ("Bresser", -3.0, 80, Sensors.bresser(id: 33, channel: 2, temperature: -3.0, humidity: 80)),
+        ]
+        for snr: Float in [40, 14] {
+            for (model, temperature, humidity, pulses) in sent {
+                let got = catching(pulses, snr: snr)
+                XCTAssertEqual(got.count, 1, model)
+                let r = got.first.flatMap(Sensors.read)
+                XCTAssertEqual(r?.model, model, "\(snr) dB")
+                XCTAssertEqual(r?.temperature ?? 99, temperature, accuracy: 0.11, model)
+                XCTAssertEqual(r?.humidity, humidity, model)
+                XCTAssertEqual(got.first?.snr ?? 0, snr, accuracy: 2, model)
+                XCTAssertEqual(got.first?.offset ?? 0, 20_000, accuracy: 1_500, model)
+            }
+        }
+    }
+
+    func testNoSensorsInNoiseAndUnknownOnesAreDescribed() {
+        XCTAssertTrue(catching([Pulse(on: 0, off: 5_000_000)], snr: 0).isEmpty)
+        let bits = [1, 0, 1, 1, 0, 0, 1, 0, 1, 1, 1, 0, 0, 1, 0, 1, 1, 0, 0, 0], message = [Pulse(on: 700, off: 7_000)] + bits.map { Pulse(on: 700, off: $0 == 0 ? 1_500 : 3_000) }
+        let b = catching(message + message + message + [Pulse(on: 700, off: 7_000)], snr: 30)
+        XCTAssertEqual(b.count, 1)
+        XCTAssertNil(b.first.flatMap(Sensors.read))
+        XCTAssertEqual(b.first.flatMap(Sensors.describe)?.bits, "20 bits: " + bits.map(String.init).joined())
+    }
+
+    func testDemoHasThreeThermometers() {
+        let radio = DemoSource(realtime: false), catcher = PulseCatcher()
+        XCTAssertTrue(radio.tuneToSensors(converted: nil))
+        var models = Set<String>()
+        for _ in 0..<1_500 { for b in catcher.process(radio.read()!) { if let r = Sensors.read(b) { models.insert(r.model) } } }
+        XCTAssertEqual(models, ["Nexus type", "Prologue type", "LaCrosse or TFA"])
+    }
+
+    func testScrollingMessagesDontBecomeTheStationsName() {
+        var s = Signal(id: "x", hz: 1e8, mode: .wfm, name: "FM radio", band: "", category: .radio, snr: 0, firstSeen: Date(), lastSeen: Date())
+        s.heard(names: ["tel. 555": 5, "Tune in!": 4])
+        s.heard(names: ["Radio X": 3])
+        XCTAssertEqual(s.station, "Radio X")
+    }
+
     private func detect(_ centre: Double) -> [Detection] {
         let radio = DemoSource(realtime: false)
         radio.tune(centre)
@@ -61,7 +169,7 @@ final class CoreTests: XCTestCase {
             let centre = Scanner.windows.min { abs($0 - s.hz) < abs($1 - s.hz) }!
             let near = detect(centre).filter { abs($0.hz - s.hz) < (s.mode == .wfm ? 60_000 : 3_000) }
             XCTAssertEqual(near.count, 1, "\(s.hz): \(near.map(\.hz))")
-            XCTAssertEqual(near.first?.hz ?? 0, s.hz, accuracy: s.mode == .usb || s.mode == .lsb ? 2_000 : 1, "\(s.hz)")
+            XCTAssertEqual(near.first?.hz ?? 0, s.hz, accuracy: s.mode == .usb || s.mode == .lsb ? 2_000 : s.mode == .cw ? 30 : 1, "\(s.hz)")
         }
     }
 

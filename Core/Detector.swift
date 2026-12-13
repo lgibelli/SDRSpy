@@ -16,6 +16,26 @@ struct Signal: Identifiable, Codable, Equatable {
     /// A bare carrier: nothing to hear, often interference made by electronics nearby or the receiver.
     var bare = false
     var loop: Loop?
+    /// What the transmission itself says it is: a station's name, a beacon's identifier.
+    var station: String?
+    /// The latest text it sent.
+    var text: String?
+    /// FM only: names received so far. Some stations scroll messages through the name field,
+    /// so the name is the one that keeps coming back.
+    var names: [String: Int]?
+
+    mutating func heard(names new: [String: Int]) {
+        guard !new.isEmpty else { return }
+        let all = (names ?? [:]).merging(new, uniquingKeysWith: +)
+        // Phone numbers, addresses and half sentences are not names.
+        func score(_ e: (key: String, value: Int)) -> Int {
+            let odd = e.key.contains { ".,:;@-/!?".contains($0) } || e.key.filter(\.isNumber).count > 2
+            return odd ? e.value : e.value * 4
+        }
+        let ranked = all.sorted { (score($0), $0.key) > (score($1), $1.key) }
+        names = Dictionary(uniqueKeysWithValues: ranked.prefix(40).map { ($0.key, $0.value) })
+        if let best = ranked.first, best.value >= 2 { station = best.key }
+    }
 
     struct Loop: Codable, Equatable { var recorded: Date; var seconds: Double }
     var playable: Bool { mode != .none }
@@ -151,13 +171,20 @@ struct Detector {
             }
             guard snr > 11 else { continue }
             var d: Detection
-            if band.mode == .usb || band.mode == .lsb, width > 700 {
+            if BandPlan.morse.contains(where: { $0.contains(middle) }) {
+                // Hard keying spreads, but the tone itself stays the strongest spot.
+                let tone = centroid(peak(middle, within: width / 2 + bin).hz)
+                d = make((tone / 10).rounded() * 10, snr, band, nil, bare: false, tolerance: 150)
+                d.mode = .cw
+            } else if band.mode == .usb || band.mode == .lsb, width > 700 {
                 // Voice has no carrier; the suppressed carrier sits just beyond the edge.
                 let dial = band.mode == .usb ? from - 250 : to + 250
                 d = make((dial / 100).rounded() * 100, snr, band, nil, bare: false, tolerance: 1_500)
             } else {
                 d = make((middle / 100).rounded() * 100, snr, band, nil, bare: false, tolerance: 400)
-                if band.mode != .nfm { d.mode = .cw }
+                if band.mode != .nfm, band.category != .beacon { d.mode = .cw }
+                // Long wave is full of interference, so this counts as a beacon only once it has identified itself.
+                if band.category == .beacon { d.category = .other }
             }
             out.append(d)
         }

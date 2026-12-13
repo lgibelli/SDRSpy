@@ -165,6 +165,8 @@ final class Demodulator {
     let mode: Mode
     /// In-channel power of the last block, linear, full scale = 1.
     private(set) var power: Float = 0
+    /// FM only: everything the station transmits, at 192 kHz, before it is cut down to the sound.
+    private(set) var multiplex: [Float] = []
 
     private let mixer: Mixer
     private let first: (FIR, FIR)
@@ -225,7 +227,8 @@ final class Demodulator {
         power = vDSP.meanSquare(z.re) + vDSP.meanSquare(z.im)
         switch mode {
         case .wfm, .none:
-            var y = audio!(discriminate(z, gain: Float(192_000 / (2 * Double.pi * 75_000))))
+            multiplex = discriminate(z, gain: Float(192_000 / (2 * Double.pi * 75_000)))
+            var y = audio!(multiplex)
             smooth(&y, seconds: 50e-6)   // European de-emphasis
             return y
         case .nfm:

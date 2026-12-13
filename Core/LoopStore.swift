@@ -67,25 +67,48 @@ final class LoopTap {
     private var samples: [Int16] = []
     private var hang = 0
     private(set) var open = false
+    let rds: RDS?
+    /// Longer than a loop's visit, so that slow identifiers fit in.
+    private var listened: [Float] = []
 
     init(_ signal: Signal, centre: Double) {
         self.signal = signal
         demodulator = Demodulator(mode: signal.mode, offset: signal.hz - centre)
+        rds = signal.mode == .wfm ? RDS() : nil
     }
 
     /// `noise` is the power one hertz of empty spectrum carries.
     func process(_ x: IQ, noise: Float) -> [Float] {
         let y = demodulator.process(x)
+        rds?.process(demodulator.multiplex)
         let quiet = noise * Float(signal.mode == .wfm ? 190_000 : signal.mode.width)
         let always = signal.mode == .wfm || signal.mode == .usb && signal.category == .digital || signal.mode == .cw
         hang = demodulator.power > quiet * 3 ? 50 : max(0, hang - 1)   // stays open half a second after speech
         open = always || hang > 0
-        if open {
-            samples.append(contentsOf: reduce(y).map { Int16(max(-1, min(1, $0)) * 32_000) })
+        let mayBeMorse = signal.mode == .cw || signal.mode == .am && BandPlan.band(at: signal.hz)?.category == .beacon
+        if open || mayBeMorse {
+            let small = reduce(y)
+            if mayBeMorse {
+                listened += small
+                if listened.count > Int(LoopStore.rate * 40) { listened.removeFirst(listened.count - Int(LoopStore.rate * 30)) }
+            }
+            guard open else { return y }
+            samples.append(contentsOf: small.map { Int16(max(-1, min(1, $0)) * 32_000) })
             let most = Int(LoopStore.length * LoopStore.rate)
             if samples.count > most * 2 { samples.removeFirst(samples.count - most) }
         }
         return y
+    }
+
+    /// What the transmission says about itself, as far as it has been understood.
+    func decoded() -> (station: String?, text: String?) {
+        if let rds { return (rds.name, rds.text) }
+        guard !listened.isEmpty else { return (nil, nil) }
+        if signal.mode == .cw { return (nil, Morse.read(listened, tones: 450...950)?.text) }
+        // Beacons repeat two or three letters, keyed at 1020 Hz, or 400 Hz on some older ones.
+        let words = Morse.read(listened, tones: 980...1_060)?.whole ?? Morse.read(listened, tones: 380...420)?.whole ?? []
+        let calls = Dictionary(grouping: words.filter { (1...4).contains($0.count) }, by: { $0 })
+        return (calls.max { $0.value.count < $1.value.count }?.key, nil)
     }
 
     func take() -> [Int16] { defer { samples = [] }; return samples }

@@ -3,6 +3,7 @@ import SwiftUI
 @MainActor @Observable
 final class AppModel {
     enum Playing: Equatable { case live, loop }
+    enum Page: Hashable { case signals(Category?), sensors }
     enum Sort: String, CaseIterable { case strength = "Strength", frequency = "Frequency", recent = "Last heard" }
 
     private(set) var signals: [Signal] = []
@@ -18,7 +19,15 @@ final class AppModel {
     private(set) var current: Signal?
     private(set) var playing: Playing?
 
-    var category: Category?
+    var page: Page? = .signals(nil) {
+        didSet { if oldValue == .sensors, page != .sensors { stopSensors() } }
+    }
+    var category: Category? { if case .signals(let c) = page { c } else { nil } }
+
+    private(set) var sensors: [Sensor] = []
+    private(set) var strangers: [Stranger] = []
+    /// Where a converter between antenna and receiver puts 433.92 MHz, in MHz.
+    var converted = UserDefaults.standard.double(forKey: "converted") { didSet { UserDefaults.standard.set(converted, forKey: "converted") } }
     var query = ""
     var sort = Sort.strength
     var volume = UserDefaults.standard.object(forKey: "volume") == nil ? 0.8 : UserDefaults.standard.float(forKey: "volume") {
@@ -59,6 +68,7 @@ final class AppModel {
             .filter { Date().timeIntervalSince($0.lastSeen) < 7 * 86_400 }
         loops.removeAll(except: Set(signals.map(\.id)))
         hf.clear(); vhf.clear()
+        sensors = []; strangers = []
         session += 1
         let id = session, speaker = speaker
         // Everything from the scanner's thread is handed to the main thread, and ignored once a newer session began.
@@ -72,7 +82,8 @@ final class AppModel {
             },
             waterfall: { c, s, f in main { self.waterfall.add(s, floor: f, centre: c) } },
             audio: { speaker.live($0) },
-            level: { v, o in main { self.level = (v, o) } }))
+            level: { v, o in main { self.level = (v, o) } },
+            burst: { b in main { self.received(b) } }))
         running = true
         scanner?.start()
     }
@@ -159,6 +170,33 @@ final class AppModel {
     var loopProgress: Double { speaker.loopProgress ?? 0 }
     func loopFile(_ s: Signal) -> URL { loops.audio(s.id) }
 
+    // MARK: Sensors
+
+    var listeningForSensors: Bool { activity == .sensors }
+    var canReachSensors: Bool { isDemo || AirspySource.reachesSensors(converted: converted * 1e6) }
+
+    func startSensors() {
+        guard running, canReachSensors else { return }
+        stopPlaying()
+        scanner?.listenForSensors(true, converted: converted * 1e6)
+    }
+    func stopSensors() { scanner?.listenForSensors(false) }
+
+    private func received(_ b: Burst) {
+        if let r = Sensors.read(b) {
+            let id = "\(r.model) \(r.id) \(r.channel ?? 0)"
+            if let i = sensors.firstIndex(where: { $0.id == id }) { sensors[i].heard(r, b) } else { sensors.append(Sensor(id: id, r, b)) }
+        } else if let d = Sensors.describe(b) {
+            if let i = strangers.firstIndex(where: { $0.timing == d.timing }) {
+                strangers[i].times += 1; strangers[i].lastSeen = b.time; strangers[i].snr = b.snr
+                if !d.bits.isEmpty { strangers[i].bits = d.bits }
+            } else {
+                strangers.append(Stranger(timing: d.timing, bits: d.bits, snr: b.snr, lastSeen: b.time))
+                if strangers.count > 30 { strangers.removeFirst() }
+            }
+        }
+    }
+
     // MARK: What to show
 
     func count(_ c: Category?) -> Int { c == nil ? signals.count : signals.count { $0.category == c } }
@@ -167,7 +205,7 @@ final class AppModel {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
         let list = signals.filter { s in
             (category == nil || s.category == category)
-                && (q.isEmpty || s.name.lowercased().contains(q) || s.band.lowercased().contains(q) || megahertz(s.hz).contains(q))
+                && (q.isEmpty || s.name.lowercased().contains(q) || s.station?.lowercased().contains(q) == true || s.text?.lowercased().contains(q) == true || s.band.lowercased().contains(q) || megahertz(s.hz).contains(q))
         }
         switch sort {
         case .strength: return list.sorted { ($0.bare ? 0 : 1, $0.snr, $0.hz) > ($1.bare ? 0 : 1, $1.snr, $1.hz) }
@@ -175,6 +213,32 @@ final class AppModel {
         case .recent: return list.sorted { ($0.lastSeen, $0.hz) > ($1.lastSeen, $1.hz) }
         }
     }
+}
+
+/// A wireless thermometer that has been understood.
+struct Sensor: Identifiable {
+    let id: String
+    var reading: Reading
+    var strengths: [Float]          // latest last, dB above the noise
+    var offset: Double
+    var lastSeen: Date
+    var times = 1
+
+    init(id: String, _ r: Reading, _ b: Burst) { self.id = id; reading = r; strengths = [b.snr]; offset = b.offset; lastSeen = b.time }
+    mutating func heard(_ r: Reading, _ b: Burst) {
+        reading = r; offset = b.offset; lastSeen = b.time; times += 1
+        strengths = Array((strengths + [b.snr]).suffix(16))
+    }
+}
+
+/// A transmission in a format the app doesn't know.
+struct Stranger: Identifiable {
+    var id: String { timing }
+    let timing: String
+    var bits: String
+    var snr: Float
+    var lastSeen: Date
+    var times = 1
 }
 
 /// Strongest level seen in each column of one half of the map, dB above the noise.

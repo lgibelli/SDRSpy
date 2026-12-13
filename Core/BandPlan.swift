@@ -42,9 +42,9 @@ enum BandPlan {
     static let bands: [Band] = [
         b(0.06, 0.1485, "Below long wave", .other, .cw),
         b(0.1485, 0.2835, "Long wave", .radio, .am, 9_000),
-        b(0.2835, 0.472, "Navigation beacon band", .beacon, .cw),
+        b(0.2835, 0.472, "Navigation beacon band", .beacon, .am),
         b(0.472, 0.479, "630 m ham band", .ham, .cw),
-        b(0.479, 0.5265, "Navigation beacon band", .beacon, .cw),
+        b(0.479, 0.5265, "Navigation beacon band", .beacon, .am),
         b(0.5265, 1.6065, "Medium wave", .radio, .am, 9_000),
         b(1.81, 2.0, "160 m ham band", .ham, .lsb),
         b(2.3, 2.495, "120 m broadcast", .radio, .am, 5_000),
@@ -105,6 +105,10 @@ enum BandPlan {
                           _ raster: Double = 0, _ origin: Double = 0) -> Band {
         Band(range: (lo * 1e6)...(hi * 1e6), name: name, category: c, mode: m, raster: raster, origin: origin)
     }
+
+    /// Parts of the ham bands kept for Morse in Region 1.
+    static let morse: [ClosedRange<Double>] = [1.81...1.838, 3.5...3.57, 7.0...7.04, 10.1...10.13, 14.0...14.07, 18.068...18.095,
+                                               21.0...21.07, 24.89...24.915, 28.0...28.07].map { ($0.lowerBound * 1e6)...($0.upperBound * 1e6) }
 
     static func band(at hz: Double) -> Band? { bands.first { $0.range.contains(hz) } }
 

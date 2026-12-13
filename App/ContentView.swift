@@ -7,16 +7,19 @@ struct ContentView: View {
     var body: some View {
         @Bindable var model = model
         NavigationSplitView {
-            List(selection: $model.category) {
+            List(selection: $model.page) {
                 row(nil, "Everything", "dot.radiowaves.left.and.right")
                 Section("Kinds of signal") { ForEach(Category.allCases) { row($0, $0.title, $0.symbol) } }
+                Section("Nearby") {
+                    Label("Thermometers", systemImage: "thermometer.medium").badge(model.sensors.count).tag(AppModel.Page.sensors)
+                }
             }
             .navigationSplitViewColumnWidth(min: 190, ideal: 210)
         } detail: {
             VStack(spacing: 0) {
                 if model.isDemo { notice("Demo. These stations are made up.", "Use my Airspy") { model.start() } }
                 if !model.running, !model.signals.isEmpty { notice(offReason, "Start") { model.start() } }
-                if !model.running, model.signals.isEmpty { welcome } else {
+                if !model.running, model.signals.isEmpty { welcome } else if model.page == .sensors { SensorsView() } else {
                     MapView().frame(height: 210).padding([.horizontal, .top], 16)
                     SignalList()
                 }
@@ -43,7 +46,7 @@ struct ContentView: View {
 
     private func row(_ c: Category?, _ title: String, _ symbol: String) -> some View {
         Label { Text(title) } icon: { Image(systemName: symbol).foregroundStyle(c?.color ?? .primary) }
-            .badge(model.count(c)).tag(c)
+            .badge(model.count(c)).tag(AppModel.Page.signals(c))
     }
 
     private var status: String {
@@ -53,6 +56,7 @@ struct ContentView: View {
             return "Looking for new signals at \(String(format: "%.1f", hz / 1e6)) MHz"
         case .recording(let hz, let n): return "Recording \(n) \(n == 1 ? "signal" : "signals") near \(String(format: "%.1f", hz / 1e6)) MHz"
         case .listening: return "Exploring waits while you listen live"
+        case .sensors: return "Listening for thermometers at 433.92 MHz"
         case .paused: return "Paused"
         case .stopped: return "Receiver is off"
         }
@@ -130,7 +134,7 @@ private struct StripView: View {
                         let p = position(s, size)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(megahertz(s.hz)).fontWeight(.semibold)
-                            Text("\(s.name), \(Int(s.snr)) dB").foregroundStyle(.secondary)
+                            Text("\(s.station ?? s.name), \(Int(s.snr)) dB").foregroundStyle(.secondary)
                         }
                         .font(.callout).padding(6).background(.regularMaterial, in: .rect(cornerRadius: 6)).fixedSize()
                         .offset(x: p.x > size.width - 220 ? p.x - 210 : p.x + 12, y: min(p.y, size.height - 62)).allowsHitTesting(false)
@@ -211,8 +215,12 @@ private struct SignalRow: View {
                         .foregroundStyle(s.category.color).frame(width: 26)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(megahertz(s.hz)).font(.title3.weight(.semibold)).monospacedDigit()
-                        Text(s.bare ? "\(s.name): carrier only, probably interference" : s.playable ? (s.mode == .wfm ? s.name : "\(s.name), \(s.mode.title)") : "\(s.name), too wide for this receiver to play")
-                            .font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                        Text(s.station.map { s.mode == .wfm ? $0 : "\(s.name), identifies as \($0)" } ?? (s.bare ? "\(s.name): carrier only, probably interference" : s.playable ? (s.mode == .wfm ? s.name : "\(s.name), \(s.mode.title)") : "\(s.name), too wide for this receiver to play"))
+                            .font(.callout).foregroundStyle(s.station != nil && s.mode == .wfm ? .primary : .secondary).lineLimit(1)
+                    }
+                    if let text = s.text {
+                        Text(text).font(s.mode == .cw ? .callout.monospaced() : .callout).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(s.mode == .cw ? .head : .tail).padding(.leading, 12).help(text)
                     }
                     Spacer(minLength: 8)
                     Text("\(Int(s.snr)) dB").monospacedDigit().frame(width: 52, alignment: .trailing).help("Strength above the noise")
@@ -221,7 +229,7 @@ private struct SignalRow: View {
                 .contentShape(.rect)
             }
             .buttonStyle(.plain).disabled(!s.playable || !model.running)
-            .accessibilityLabel("Listen live to \(megahertz(s.hz)), \(s.name), \(Int(s.snr)) dB, heard \(ago(s.lastSeen))")
+            .accessibilityLabel("Listen live to \(megahertz(s.hz)), \(s.station ?? s.name), \(Int(s.snr)) dB, heard \(ago(s.lastSeen))")
             .help(s.playable ? "Listen live" : "DAB blocks are 1.5 MHz wide; this receiver hears 0.77 MHz at once")
             Group {
                 if let loop = s.loop {
@@ -255,8 +263,8 @@ struct PlayerView: View {
             HStack(spacing: 18) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(megahertz(s.hz)).font(.largeTitle.weight(.semibold)).monospacedDigit()
-                    Text(s.name).foregroundStyle(.secondary)
-                    Text(state(s)).font(.callout)
+                    Text(s.station ?? s.name).foregroundStyle(.secondary).lineLimit(1)
+                    Text(state(s)).font(.callout).lineLimit(1)
                     if model.playing == .live {
                         HStack {
                             Picker("Mode", selection: Binding(get: { s.mode }, set: { model.listen(hz: s.hz, mode: $0) })) {
@@ -271,7 +279,13 @@ struct PlayerView: View {
                     }
                 }
                 .frame(width: 270, alignment: .leading)
-                if model.playing == .live { WaterfallView(signal: s) } else { LoopView() }
+                VStack(spacing: 8) {
+                    if model.playing == .live { WaterfallView(signal: s) } else { LoopView() }
+                    if let text = s.text {
+                        Text(text).font(s.mode == .cw ? .body.monospaced() : .body).lineLimit(1).truncationMode(s.mode == .cw ? .head : .tail)
+                            .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
                 VStack(alignment: .trailing, spacing: 10) {
                     Picker("Play", selection: Binding(get: { model.playing ?? .live }, set: { $0 == .live ? model.listen(s) : model.playLoop(s) })) {
                         Text("Live").tag(AppModel.Playing.live)

@@ -1,0 +1,312 @@
+import Accelerate
+import Foundation
+
+/// One flash of an on-off transmitter and the silence after it, in microseconds.
+struct Pulse: Equatable { var on: Double, off: Double }
+
+/// One whole transmission.
+struct Burst {
+    var pulses: [Pulse]
+    var time: Date
+    /// Strength while transmitting, above the noise, dB.
+    var snr: Float
+    /// Distance from 433.92 MHz, Hz.
+    var offset: Double
+}
+
+/// Finds on-off keyed transmissions within 100 kHz of 433.92 MHz and measures their timing.
+final class PulseCatcher {
+    /// The receiver's centre is kept this far above 433.92 MHz, away from its small blemish at the centre.
+    static let offset = 170_000.0
+    private static let rate = 256_000.0, group = 8, tick = 1e6 * Double(group) / rate   // 31.25 µs
+
+    private let down = Mixer(shift: -PulseCatcher.offset, rate: Rate.radio)
+    private let filter = (FIR(lowpass(cutoff: 110_000, rate: Rate.radio, taps: 65), by: 3), FIR(lowpass(cutoff: 110_000, rate: Rate.radio, taps: 65), by: 3))
+    private var last: (re: Float, im: Float) = (0, 0)
+    private var noise: Float = 0
+    private var on = false, length = 0
+    private var pulses: [Pulse] = []
+    private var top: Float = 0, sum: Float = 0, count = 0
+    private var turn: (re: Float, im: Float) = (0, 0)
+
+    func process(_ x: IQ) -> [Burst] {
+        let m = down(x), z = IQ(re: filter.0(m.re), im: filter.1(m.im))
+        let n = z.count / Self.group
+        var power = [Float](repeating: 0, count: n), turnRe = power, turnIm = power
+        for g in 0..<n {
+            var p: Float = 0, a: Float = 0, b: Float = 0
+            for i in g * Self.group..<(g + 1) * Self.group {
+                let re = z.re[i], im = z.im[i]
+                p += re * re + im * im
+                a += re * last.re + im * last.im
+                b += im * last.re - re * last.im
+                last = (re, im)
+            }
+            power[g] = p / Float(Self.group); turnRe[g] = a; turnIm[g] = b
+        }
+        // The quieter part of each block shows the noise, even while something transmits.
+        let quiet = power.sorted()[n * 3 / 10] * 1.2
+        noise = noise == 0 || quiet < noise ? quiet : noise * 0.98 + min(quiet, noise * 2) * 0.02
+
+        var out: [Burst] = []
+        for g in 0..<n {
+            let limit = max(noise * 5, top * 0.25)
+            let now = on ? power[g] > limit * 0.7 : power[g] > limit
+            if now {
+                top = max(top, power[g]); sum += power[g]; count += 1
+                turn.re += turnRe[g]; turn.im += turnIm[g]
+            }
+            if now != on {
+                if now { if !pulses.isEmpty { pulses[pulses.count - 1].off = Double(length) * Self.tick } }
+                else { pulses.append(Pulse(on: Double(length) * Self.tick, off: 0)) }
+                on = now
+                length = 0
+            }
+            length += 1
+            if !on, !pulses.isEmpty, Double(length) * Self.tick > 12_000 {
+                pulses[pulses.count - 1].off = 12_000
+                if pulses.count >= 16 {
+                    out.append(Burst(pulses: pulses, time: Date(), snr: dB(sum / Float(count) / noise),
+                                     offset: Double(atan2(turn.im, turn.re)) / (2 * .pi) * Self.rate))
+                }
+                clear()
+            }
+            if on && Double(length) * Self.tick > 30_000 || pulses.count > 3_000 { clear() }   // a steady carrier, not a sensor
+        }
+        return out
+    }
+
+    private func clear() { pulses = []; top = 0; sum = 0; count = 0; turn = (0, 0) }
+}
+
+/// What a sensor says.
+struct Reading: Equatable {
+    var model: String
+    var id: Int
+    var channel: Int?
+    var temperature: Double
+    var humidity: Int?
+    var batteryLow: Bool?
+}
+
+/// Cheap wireless thermometers each have a format of their own. None is encrypted. They send a message several
+/// times in a row, and a message counts only if its checksum fits, or, where there is none, if it arrives repeatedly.
+enum Sensors {
+    static func read(_ b: Burst) -> Reading? {
+        let formats: [([Pulse]) -> Reading?] = [lacrosse, bresser, rubicsonOrNexus, gtwt02, prologue, infactory]
+        for decode in formats {
+            if let r = decode(b.pulses), (-45...75).contains(r.temperature), (0...100).contains(r.humidity ?? 0) { return r }
+        }
+        return nil
+    }
+
+    // MARK: Timing to bits
+
+    private typealias Bits = [UInt8]
+    private static func near(_ a: Double, _ b: Double, _ tolerance: Double) -> Bool { abs(a - b) <= b * tolerance + 35 }
+
+    /// Equal pulses; the silence after each one is the bit. Anything else ends a message.
+    private static func bySilence(_ p: [Pulse], zero: Double, one: Double) -> [Bits] {
+        var rows: [Bits] = [[]]
+        for x in p {
+            if x.on < 900, near(x.off, zero, 0.2) { rows[rows.count - 1].append(0) }
+            else if x.on < 900, near(x.off, one, 0.2) { rows[rows.count - 1].append(1) }
+            else { rows.append([]) }
+        }
+        return rows
+    }
+
+    /// The length of the pulse is the bit. A much longer pulse starts a message.
+    private static func byLength(_ p: [Pulse], zero: Double, one: Double) -> [Bits] {
+        var rows: [Bits] = [[]]
+        for x in p {
+            if near(x.on, zero, 0.2) { rows[rows.count - 1].append(0) }
+            else if near(x.on, one, 0.2) { rows[rows.count - 1].append(1) }
+            else { rows.append([]); continue }
+            if x.off > 3 * (zero + one) { rows.append([]) }
+        }
+        return rows
+    }
+
+    /// The message of `length` bits that arrived most often, if it did so at least `times` times.
+    private static func repeated(_ rows: [Bits], _ length: ClosedRange<Int>, times: Int) -> Bits? {
+        let counts = Dictionary(grouping: rows.filter { length.contains($0.count) && Set($0).count > 1 }, by: { $0 })
+        guard let best = counts.max(by: { $0.value.count < $1.value.count }), best.value.count >= times else { return nil }
+        return best.key
+    }
+
+    private static func number(_ b: Bits, _ from: Int, _ count: Int) -> Int { b[from..<from + count].reduce(0) { $0 << 1 | Int($1) } }
+    private static func signed(_ v: Int, _ bits: Int) -> Int { v >= 1 << (bits - 1) ? v - (1 << bits) : v }
+    private static func bytes(_ b: Bits, _ count: Int) -> [UInt8] { (0..<count).map { UInt8(number(b, $0 * 8, 8)) } }
+    private static func bits(_ v: Int, _ count: Int) -> Bits { (0..<count).map { UInt8(v >> (count - 1 - $0) & 1) } }
+
+    // MARK: Checksums
+
+    static func crc8(_ data: [UInt8], polynomial: UInt8, start: UInt8) -> UInt8 {
+        var r = start
+        for d in data {
+            r ^= d
+            for _ in 0..<8 { r = r & 0x80 != 0 ? (r << 1) ^ polynomial : r << 1 }
+        }
+        return r
+    }
+
+    /// Used by LaCrosse: a key that shifts with every bit, starting at the end of the message.
+    static func digest(_ data: [UInt8], generator: UInt8, key start: UInt8) -> UInt8 {
+        var key = start, sum: UInt8 = 0
+        for d in data.reversed() {
+            for i in 0..<8 {
+                if (d >> UInt8(i)) & 1 == 1 { sum ^= key }
+                key = key & 0x80 != 0 ? (key << 1) ^ generator : key << 1
+            }
+        }
+        return sum
+    }
+
+    // MARK: Formats
+
+    /// Sold under dozens of names: id 8, battery 1, unused 1, channel 2, temperature 12, always 1111, humidity 8.
+    /// Rubicson and its relatives put a checksum where the humidity would be.
+    private static func rubicsonOrNexus(_ p: [Pulse]) -> Reading? {
+        guard let b = repeated(bySilence(p, zero: 1_000, one: 2_000), 36...36, times: 3), number(b, 24, 4) == 15 else { return nil }
+        var r = Reading(model: "Nexus type", id: number(b, 0, 8), channel: number(b, 10, 2) + 1,
+                        temperature: Double(signed(number(b, 12, 12), 12)) / 10, humidity: number(b, 28, 8), batteryLow: b[8] == 0)
+        if crc8(bytes(b, 3) + [0xF0, UInt8(number(b, 28, 8))], polynomial: 0x31, start: 0x6C) == 0 {
+            r.model = "Rubicson type"
+            r.humidity = nil
+        } else if r.humidity == 0 { r.humidity = nil }
+        return r
+    }
+
+    /// type 4, id 8, battery 1, button 1, channel 2, temperature 12, humidity 8
+    private static func prologue(_ p: [Pulse]) -> Reading? {
+        guard let b = repeated(bySilence(p, zero: 2_000, one: 4_000), 36...37, times: 3), [5, 9].contains(number(b, 0, 4)) else { return nil }
+        let h = number(b, 28, 8)
+        return Reading(model: "Prologue type", id: number(b, 4, 8), channel: number(b, 14, 2) + 1,
+                       temperature: Double(signed(number(b, 16, 12), 12)) / 10, humidity: h == 0xCC || h == 0 ? nil : h, batteryLow: b[12] == 0)
+    }
+
+    /// Sum of the half-bytes, leaving out the checksum itself.
+    private static func halfByteSum(_ b: Bits) -> Int {
+        stride(from: 0, to: 28, by: 4).reduce(0) { $0 + number(b, $1, 4) } + number(b, 28, 3) * 2
+    }
+
+    /// id 8, battery 1, button 1, channel 2, temperature 12, humidity 7, sum of the half-bytes 6
+    private static func gtwt02(_ p: [Pulse]) -> Reading? {
+        guard let b = repeated(bySilence(p, zero: 2_000, one: 4_000), 37...37, times: 2), halfByteSum(b) & 63 == number(b, 31, 6) else { return nil }
+        let h = number(b, 24, 7)
+        return Reading(model: "GT-WT-02", id: number(b, 0, 8), channel: number(b, 10, 2) + 1,
+                       temperature: Double(signed(number(b, 12, 12), 12)) / 10, humidity: h == 10 || h == 110 ? nil : h, batteryLow: b[8] == 1)
+    }
+
+    /// The checksum covers the message with the checksum's own place taken by the channel.
+    private static func infactoryCheck(_ message: [UInt8]) -> UInt8 {
+        var m = message
+        m[1] = (m[1] & 15) | (m[4] & 15) << 4
+        return crc4(Array(m[..<4])) ^ (m[4] >> 4)
+    }
+
+    private static func crc4(_ data: [UInt8]) -> UInt8 {
+        var r: UInt8 = 0
+        for d in data {
+            r ^= d
+            for _ in 0..<8 { r = r & 0x80 != 0 ? (r << 1) ^ 0x30 : r << 1 }
+        }
+        return r >> 4
+    }
+
+    /// id 8, checksum 4, flags 4, temperature 12 (tenths of °F + 900), humidity 8 (decimal digits), unused 2, channel 2
+    private static func infactory(_ p: [Pulse]) -> Reading? {
+        guard let b = repeated(bySilence(p, zero: 2_000, one: 4_000), 40...40, times: 2) else { return nil }
+        let m = bytes(b, 5)
+        guard infactoryCheck(m) == m[1] >> 4 else { return nil }
+        return Reading(model: "inFactory", id: number(b, 0, 8), channel: number(b, 38, 2),
+                       temperature: celsius(number(b, 16, 12)), humidity: number(b, 28, 4) * 10 + number(b, 32, 4), batteryLow: b[13] == 1)
+    }
+
+    /// id 8, battery 1, test 1, channel 2, temperature 12 (tenths of °C + 500), humidity 8, checksum 8. Also sold by TFA.
+    private static func lacrosse(_ p: [Pulse]) -> Reading? {
+        guard let b = repeated(byLength(p, zero: 208, one: 417), 40...41, times: 2) else { return nil }
+        let m = bytes(b, 5)
+        guard digest(Array(m[..<4]), generator: 0x31, key: 0xF4) == m[4] else { return nil }
+        return Reading(model: "LaCrosse or TFA", id: number(b, 0, 8), channel: number(b, 10, 2) + 1,
+                       temperature: Double(number(b, 12, 12) - 500) / 10, humidity: number(b, 24, 8), batteryLow: b[8] == 1)
+    }
+
+    /// id 8, battery 1, test 1, channel 2, temperature 12 (tenths of °F + 900), humidity 8, sum of the bytes 8
+    private static func bresser(_ p: [Pulse]) -> Reading? {
+        guard let b = repeated(byLength(p, zero: 250, one: 500), 40...41, times: 2) else { return nil }
+        let m = bytes(b, 5)
+        guard m[0] &+ m[1] &+ m[2] &+ m[3] == m[4] else { return nil }
+        return Reading(model: "Bresser", id: number(b, 0, 8), channel: number(b, 10, 2),
+                       temperature: celsius(number(b, 12, 12)), humidity: number(b, 24, 8), batteryLow: b[8] == 1)
+    }
+
+    private static func celsius(_ raw: Int) -> Double { ((Double(raw - 900) / 10 - 32) / 1.8 * 10).rounded() / 10 }
+
+    // MARK: Unknown formats
+
+    /// A description of a transmission nobody here understands: enough to recognise it again, or to work out its format.
+    static func describe(_ b: Burst) -> (timing: String, bits: String)? {
+        typealias Length = (typical: Double, share: Double)
+        func lengths(_ v: [Double]) -> [Length] {
+            var groups: [[Double]] = []
+            for x in v.sorted() {
+                if let l = groups.last?.last, x < l * 1.3 + 35 { groups[groups.count - 1].append(x) } else { groups.append([x]) }
+            }
+            return groups.map { ($0[$0.count / 2], Double($0.count) / Double(v.count)) }.filter { $0.share > 0.15 }
+        }
+        let on = lengths(b.pulses.map(\.on)), off = lengths(b.pulses.dropLast().map(\.off))
+        guard (1...2).contains(on.count), (1...3).contains(off.count) else { return nil }
+        func text(_ v: [Length]) -> String { v.map { String(Int(($0.typical / 50).rounded() * 50)) }.joined(separator: "/") }
+        var rows: [Bits] = []
+        if on.count == 2 { rows = byLength(b.pulses, zero: on[0].typical, one: on[1].typical) }
+        else if off.count >= 2 { rows = bySilence(b.pulses, zero: off[0].typical, one: off[1].typical) }
+        let row = repeated(rows, 12...200, times: 2)
+        return ("pulses \(text(on)) µs, silences \(text(off)) µs", row.map { "\($0.count) bits: " + $0.map(String.init).joined() } ?? "")
+    }
+
+    // MARK: Sending, for the demo and the tests
+
+    private static func sendBySilence(_ b: Bits, zero: Double, one: Double, sync: Double, times: Int) -> [Pulse] {
+        let message = [Pulse(on: 500, off: sync)] + b.map { Pulse(on: 500, off: $0 == 0 ? zero : one) }
+        return Array(repeating: message, count: times).flatMap { $0 } + [Pulse(on: 500, off: sync)]
+    }
+    private static func sendByLength(_ b: Bits, zero: Double, one: Double, sync: Double, times: Int) -> [Pulse] {
+        let message = [Pulse](repeating: Pulse(on: sync, off: sync), count: 4) + b.map { $0 == 0 ? Pulse(on: zero, off: one) : Pulse(on: one, off: zero) }
+        return Array(repeating: message, count: times).flatMap { $0 } + [Pulse(on: sync, off: 12_000)]
+    }
+    private static func tenths(_ t: Double) -> Int { Int((t * 10).rounded()) & 0xFFF }
+    private static func fahrenheit(_ t: Double) -> Int { Int(((t * 1.8 + 32) * 10).rounded()) + 900 }
+
+    static func nexus(id: Int, channel: Int, temperature: Double, humidity: Int) -> [Pulse] {
+        let b = bits(id, 8) + [1, 0] + bits(channel - 1, 2) + bits(tenths(temperature), 12) + [1, 1, 1, 1] + bits(humidity, 8)
+        return sendBySilence(b, zero: 1_000, one: 2_000, sync: 4_000, times: 12)
+    }
+    static func rubicson(id: Int, channel: Int, temperature: Double) -> [Pulse] {
+        let b = bits(id, 8) + [1, 0] + bits(channel - 1, 2) + bits(tenths(temperature), 12) + [1, 1, 1, 1]
+        let check = crc8(bytes(b, 3) + [0xF0], polynomial: 0x31, start: 0x6C)
+        return sendBySilence(b + bits(Int(check), 8), zero: 1_000, one: 2_000, sync: 4_000, times: 12)
+    }
+    static func prologue(id: Int, channel: Int, temperature: Double, humidity: Int) -> [Pulse] {
+        let b = bits(9, 4) + bits(id, 8) + [1, 0] + bits(channel - 1, 2) + bits(tenths(temperature), 12) + bits(humidity, 8)
+        return sendBySilence(b, zero: 2_000, one: 4_000, sync: 9_000, times: 7)
+    }
+    static func gtwt02(id: Int, channel: Int, temperature: Double, humidity: Int) -> [Pulse] {
+        let b = bits(id, 8) + [0, 0] + bits(channel - 1, 2) + bits(tenths(temperature), 12) + bits(humidity, 7)
+        return sendBySilence(b + bits(halfByteSum(b) & 63, 6), zero: 2_000, one: 4_000, sync: 9_000, times: 6)
+    }
+    static func infactory(id: Int, channel: Int, temperature: Double, humidity: Int) -> [Pulse] {
+        let rest = bits(fahrenheit(temperature), 12) + bits(humidity / 10, 4) + bits(humidity % 10, 4) + bits(channel & 3, 4)
+        let check = infactoryCheck([UInt8(id), 0] + bytes(rest, 3))
+        return sendBySilence(bits(id, 8) + bits(Int(check), 4) + [0, 0, 0, 0] + rest, zero: 2_000, one: 4_000, sync: 8_000, times: 6)
+    }
+    static func lacrosse(id: Int, channel: Int, temperature: Double, humidity: Int) -> [Pulse] {
+        let b = bits(id, 8) + [0, 0] + bits(channel - 1, 2) + bits(Int((temperature * 10).rounded()) + 500, 12) + bits(humidity, 8)
+        return sendByLength(b + bits(Int(digest(bytes(b, 4), generator: 0x31, key: 0xF4)), 8), zero: 208, one: 417, sync: 833, times: 4)
+    }
+    static func bresser(id: Int, channel: Int, temperature: Double, humidity: Int) -> [Pulse] {
+        let b = bits(id, 8) + [0, 0] + bits(channel, 2) + bits(fahrenheit(temperature), 12) + bits(humidity, 8)
+        return sendByLength(b + bits(Int(bytes(b, 4).reduce(0, &+)), 8), zero: 250, one: 500, sync: 750, times: 4)
+    }
+}
