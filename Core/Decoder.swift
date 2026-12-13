@@ -52,6 +52,8 @@ enum Decoded {
     case slot(Message.Kind, [Message])
     case message(Message)
     case picture(Picture)
+    /// How a weather satellite comes in, whether or not there is a picture yet.
+    case satellite(WeatherSatellite.State)
     case guidance(Guidance)
     /// A very long wave signal with the rhythm navies use to reach submarines.
     case navy
@@ -91,6 +93,7 @@ enum Decoders {
         case .cw:
             if mark?.isNavy == true { return [NavyRhythm(emit: emit)] }
             return abs(s.hz - 77_500) < 200 ? [TimeSignal(emit: emit)] : []
+        case .lrpt: return [WeatherSatellite(emit: emit)]
         case .wfm, .none: return []
         }
     }

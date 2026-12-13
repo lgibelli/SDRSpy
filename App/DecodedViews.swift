@@ -30,7 +30,7 @@ struct DecodedPanel: View {
         if model.picture?.signal == s.id { return true }
         if !model.currentMessages.isEmpty || model.guidance[s.id] != nil { return true }
         let mark = BandPlan.landmark(near: s.hz)
-        return s.category == .digital || s.mode == .cw || mark?.isData == true || mark?.name.contains("packet") == true
+        return s.category == .digital || s.mode == .cw || s.mode == .lrpt || mark?.isData == true || mark?.name.contains("packet") == true
     }
 
     var body: some View {
@@ -40,9 +40,10 @@ struct DecodedPanel: View {
                 else if let g = model.guidance[s.id] { GuidanceView(guidance: g, station: s.station) }
                 else if abs(s.hz - 77_500) < 200 { ClockView() }
                 else if s.mode == .cw { MorseView(signal: s) }
+                else if s.mode == .lrpt { SatelliteWaitView(state: model.satellite.flatMap { $0.signal == s.id && Date().timeIntervalSince($0.at) < 30 ? $0.state : nil }) }
                 else { MessagesView(messages: model.currentMessages, waiting: "Waiting for a message", detail: waiting(s)) }
             }
-            .frame(height: 210).frame(maxWidth: .infinity)
+            .frame(height: s.mode == .lrpt ? 320 : 210).frame(maxWidth: .infinity)
         }
     }
 
@@ -52,6 +53,68 @@ struct DecodedPanel: View {
         if name.contains("SSTV") { return "A picture appears here as soon as somebody sends one." }
         return "Messages are short bursts. They appear here as they arrive."
     }
+}
+
+private struct SatelliteWaitView: View {
+    let state: WeatherSatellite.State?
+    var body: some View {
+        if let state, state.frames == 0 {
+            ContentUnavailableView("A satellite is there, but too weak", systemImage: "antenna.radiowaves.left.and.right",
+                                   description: Text("The signal is at \(Int(state.quality.rounded())) dB; a picture needs about 5. It gets stronger as the satellite climbs. An antenna outdoors with a free view of the sky helps most."))
+        } else if state != nil { ContentUnavailableView("Receiving a picture", systemImage: "cloud.sun.rain", description: Text("The first lines appear in a few seconds.")) }
+        else {
+            ContentUnavailableView("No satellite above you right now", systemImage: "cloud.sun.rain",
+                                   description: Text("They pass a few times a day for about ten minutes. You don’t have to wait here: the app looks for them by itself and keeps the pictures."))
+        }
+    }
+}
+
+/// On the page about satellites: the pass going on now, and the pictures of earlier ones.
+struct SatellitePictures: View {
+    @Environment(AppModel.self) private var model
+    var body: some View {
+        let past = model.recordings.filter { $0.kind == .picture && $0.category == .satellite }
+        let now = model.picture.flatMap { p in model.satellite.flatMap { $0.signal == p.signal && p.picture.progress < 1 && Date().timeIntervalSince($0.at) < 30 ? p.picture : nil } }
+        if now != nil || !past.isEmpty {
+            ScrollView(.horizontal) {
+                HStack(alignment: .top, spacing: 14) {
+                    if let now, let image = now.image { tile("Receiving now", now.note ?? "", bold: true) { Image(decorative: image, scale: 1).resizable().aspectRatio(contentMode: .fit) } }
+                    ForEach(past) { r in
+                        Button { NSWorkspace.shared.open(model.file(r)); model.mark([r], heard: true) } label: {
+                            tile(r.start.formatted(.dateTime.weekday().hour().minute()), r.text ?? "", bold: !r.heard) { Thumbnail(url: model.file(r)) }
+                        }
+                        .buttonStyle(.plain).help("Open the picture")
+                    }
+                }
+                .padding(.horizontal, 16).padding(.vertical, 12)
+            }
+            .frame(height: 250)
+            Divider()
+        }
+    }
+    private func tile(_ title: String, _ text: String, bold: Bool, @ViewBuilder _ image: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            image().frame(maxHeight: 178, alignment: .top).frame(minWidth: 120, alignment: .leading)
+            Text(title).fontWeight(bold ? .bold : .regular)
+            Text(text).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+        }
+        .frame(maxWidth: 420, alignment: .leading)
+    }
+}
+
+/// A small version of a picture on disk. Satellite pictures have millions of points, far too many to read for a list.
+struct Thumbnail: View {
+    let url: URL
+    private static let cache = NSCache<NSURL, NSImage>()
+    private var image: NSImage? {
+        if let i = Self.cache.object(forKey: url as NSURL) { return i }
+        guard let s = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let c = CGImageSourceCreateThumbnailAtIndex(s, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 800] as CFDictionary) else { return nil }
+        let i = NSImage(cgImage: c, size: .zero)
+        Self.cache.setObject(i, forKey: url as NSURL)
+        return i
+    }
+    var body: some View { if let image { Image(nsImage: image).resizable().aspectRatio(contentMode: .fit) } else { Image(systemName: "photo") } }
 }
 
 private struct MorseView: View {
@@ -79,7 +142,8 @@ private struct PictureView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text(picture.progress < 1 ? "Receiving a picture" : "Picture received").font(.title2.weight(.semibold))
                 Text("\(picture.mode), \(picture.width) by \(picture.height) points").foregroundStyle(.secondary)
-                if picture.progress < 1 { ProgressView(value: picture.progress).frame(width: 220) } else { Text("It is in Recordings, where you can save or share it.").foregroundStyle(.secondary) }
+                if picture.progress < 1, let note = picture.note { HStack { ProgressView().controlSize(.small); Text(note) }; Text("The satellite sends it line by line as it flies. It is kept when the pass is over.").foregroundStyle(.secondary).frame(maxWidth: 300, alignment: .leading) }
+                else if picture.progress < 1 { ProgressView(value: picture.progress).frame(width: 220) } else { Text("It is in Recordings, where you can save or share it.").foregroundStyle(.secondary) }
             }
         }
         .padding(12)

@@ -181,7 +181,7 @@ final class CoreTests: XCTestCase {
     }
 
     func testDetectorFindsEachStationOnceAtItsFrequency() {
-        for s in DemoSource.stations {
+        for s in DemoSource.stations where s.mode != .lrpt {
             let centre = Scanner.windows.min { abs($0 - s.hz) < abs($1 - s.hz) }!
             let radio = DemoSource(realtime: false)
             radio.tune(centre)
@@ -190,6 +190,14 @@ final class CoreTests: XCTestCase {
             for _ in 0..<(s.data == nil ? 1 : 100) where near.isEmpty { near = detect(centre, radio).filter { abs($0.hz - s.hz) < (s.mode == .wfm ? 60_000 : 3_000) } }
             XCTAssertEqual(near.count, 1, "\(s.hz): \(near.map(\.hz))")
             XCTAssertEqual(near.first?.hz ?? 0, s.hz, accuracy: s.mode == .usb || s.mode == .lsb ? 2_000 : s.mode == .cw ? 30 : 1, "\(s.hz)")
+        }
+    }
+
+    /// Its 120 kHz of even noise must not be taken for a row of voice channels. The scanner looks for it in another way.
+    func testSatelliteIsNotTakenForOtherSignals() {
+        let hz = BandPlan.weatherSatellites.max()!
+        for shift in [-200_000.0, -100_000, 60_000, 150_000, 250_000] {
+            XCTAssertEqual(detect(hz + shift).filter { abs($0.hz - hz) < 80_000 }.map(\.hz), [])
         }
     }
 

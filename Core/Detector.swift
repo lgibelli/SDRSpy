@@ -169,6 +169,8 @@ struct Detector {
             let width = to - from, snr = dB(top / floor), middle = (from + to) / 2
             i = last + 1
             if let mark = BandPlan.landmark(near: middle) {
+                // A bump in the noise could be anything. The scanner looks for satellites itself, by their structure.
+                if mark.mode == .lrpt { continue }
                 if taken.insert(mark.hz).inserted { out.append(make(mark.hz, snr, band, mark, bare: false, tolerance: 500)) }
                 continue
             }

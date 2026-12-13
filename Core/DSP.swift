@@ -123,7 +123,7 @@ final class Spectrum {
 }
 
 enum Mode: String, Codable, CaseIterable {
-    case wfm, nfm, am, usb, lsb, cw, none
+    case wfm, nfm, am, usb, lsb, cw, lrpt, none
 
     var title: String {
         switch self {
@@ -133,6 +133,7 @@ enum Mode: String, Codable, CaseIterable {
         case .usb: "USB"
         case .lsb: "LSB"
         case .cw: "CW"
+        case .lrpt: "Weather picture"
         case .none: "Not playable"
         }
     }
@@ -144,6 +145,7 @@ enum Mode: String, Codable, CaseIterable {
         case .am: 9_000
         case .usb, .lsb: 2_700
         case .cw: 500
+        case .lrpt: 115_000
         case .none: 0
         }
     }
@@ -171,6 +173,8 @@ final class Demodulator {
     private(set) var plain: [Float] = []
     /// AM only: strength of the signal within 12 kHz either side, wide enough for what navigation beacons send.
     private(set) var envelope: [Float] = []
+    /// Weather satellites only: the whole signal at 192 kHz, its frequency at zero.
+    private(set) var baseband = IQ()
 
     private let mixer: Mixer
     private let first: (FIR, FIR)
@@ -194,6 +198,12 @@ final class Demodulator {
             first = pair(lowpass(cutoff: 95_000, rate: Rate.radio, taps: 65), by: 4)
             channel = nil
             audio = FIR(lowpass(cutoff: 15_000, rate: 192_000, taps: 97), by: 4)
+            restore = nil
+        case .lrpt:
+            mixer = Mixer(shift: offset, rate: Rate.radio)
+            first = pair(lowpass(cutoff: 75_000, rate: Rate.radio, taps: 97), by: 4)
+            channel = nil
+            audio = nil
             restore = nil
         case .nfm:
             mixer = Mixer(shift: offset, rate: Rate.radio)
@@ -231,6 +241,9 @@ final class Demodulator {
         if let channel { z = IQ(re: channel.0(z.re), im: channel.1(z.im)) }
         power = vDSP.meanSquare(z.re) + vDSP.meanSquare(z.im)
         switch mode {
+        case .lrpt:
+            baseband = z
+            return [Float](repeating: 0, count: x.count / 16)    // it sounds like noise, so it stays silent
         case .wfm, .none:
             multiplex = discriminate(z, gain: Float(192_000 / (2 * Double.pi * 75_000)))
             var y = audio!(multiplex)

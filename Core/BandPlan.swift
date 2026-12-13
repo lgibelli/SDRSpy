@@ -158,12 +158,17 @@ enum BandPlan {
             .init(hz: 136_975_000, name: "Aircraft data link (VDL2)", category: .aircraft, mode: .am, width: 6_000),
             .init(hz: 144_800_000, name: "APRS position reports", category: .digital, mode: .nfm, width: 3_000),
             .init(hz: 145_500_000, name: "2 m FM calling", category: .ham, mode: .nfm, width: 3_000),
+            .init(hz: 137_100_000, name: "Meteor weather satellite", category: .satellite, mode: .lrpt, width: 65_000),
+            .init(hz: 137_900_000, name: "Meteor weather satellite", category: .satellite, mode: .lrpt, width: 65_000),
             .init(hz: 145_800_000, name: "Space station downlink", category: .satellite, mode: .nfm, width: 4_000),
             .init(hz: 145_825_000, name: "Space station packet radio", category: .satellite, mode: .nfm, width: 4_000),
             .init(hz: 156_800_000, name: "Marine channel 16", category: .other, mode: .nfm, width: 3_000),
             .init(hz: 161_975_000, name: "Ship positions (AIS)", category: .other, mode: .nfm, width: 3_000),
             .init(hz: 162_025_000, name: "Ship positions (AIS)", category: .other, mode: .nfm, width: 3_000),
         ]
+
+    /// Where the Russian weather satellites send their pictures.
+    static let weatherSatellites = landmarks.filter { $0.mode == .lrpt }.map(\.hz)
 
     static func landmark(near hz: Double) -> Landmark? {
         landmarks.first {

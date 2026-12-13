@@ -67,6 +67,10 @@ struct ContentView: View {
                 Divider()
                 MessagesView(messages: model.messages).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        case .signals(.satellite):
+            MapView().frame(height: 210).padding([.horizontal, .top], 16)
+            SatellitePictures()
+            SignalList()
         default:
             MapView().frame(height: 210).padding([.horizontal, .top], 16)
             SignalList()
@@ -223,8 +227,17 @@ struct SignalList: View {
             }
             .padding(.horizontal, 16).padding(.vertical, 8)
             if shown.isEmpty {
-                ContentUnavailableView(model.firstSweep == nil ? "Nothing here right now" : "Still looking", systemImage: "waveform.slash",
-                                       description: Text(model.firstSweep == nil ? "Many signals come and go. The receiver keeps checking." : "Signals appear here as they are found."))
+                Group {
+                    if model.category == .satellite, model.firstSweep == nil {
+                        ContentUnavailableView("No satellite above you right now", systemImage: "cloud.sun.rain",
+                                               description: Text(model.watchesSatellites ? "Weather satellites pass a few times a day, for about ten minutes. The app watches for them and keeps their pictures here."
+                                                                                         : "Receiving weather pictures is switched off in Settings."))
+                    } else {
+                        ContentUnavailableView(model.firstSweep == nil ? "Nothing here right now" : "Still looking", systemImage: "waveform.slash",
+                                               description: Text(model.firstSweep == nil ? "Many signals come and go. The receiver keeps checking." : "Signals appear here as they are found."))
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(shown) { SignalRow(signal: $0).listRowInsets(.init(top: 0, leading: 8, bottom: 0, trailing: 8)) }
                     .listStyle(.plain).scrollContentBackground(.hidden)
@@ -277,7 +290,7 @@ private struct SignalRow: View {
                     .menuStyle(.button).fixedSize()
                     .help("Replay the last \(Int(loop.seconds)) seconds heard, recorded \(ago(loop.recorded)). The arrow lists earlier recordings.")
                     .accessibilityLabel("Replay \(Int(loop.seconds)) seconds of \(megahertz(s.hz))")
-                } else { Text(s.playable && !s.bare && s.category != .digital ? "No recording yet" : "").font(.caption).foregroundStyle(.tertiary) }
+                } else { Text(s.playable && !s.bare && s.category != .digital && s.mode != .lrpt ? "No recording yet" : "").font(.caption).foregroundStyle(.tertiary) }
             }
             .frame(width: 104, alignment: .trailing)
         }

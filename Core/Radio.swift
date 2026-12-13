@@ -45,15 +45,38 @@ final class AirspySource: RadioSource {
 
     init() throws {
         guard Self.isConnected else { throw airspy_is_plugged_in() == 1 ? RadioError.busy : .notFound }
-        guard airspyhf_open(&device) == 0 else { throw RadioError.busy }
+        guard open() else { throw RadioError.busy }
+    }
+
+    private func open() -> Bool {
+        guard airspyhf_open(&device) == 0 else { device = nil; return false }
         airspyhf_set_samplerate(device, UInt32(Rate.radio))
         airspyhf_set_hf_agc(device, 1)
         let me = Unmanaged.passUnretained(self).toOpaque()
-        guard airspyhf_start(device, { transfer in
+        let started = airspyhf_start(device, { transfer in
             let t = transfer!.pointee
             Unmanaged<AirspySource>.fromOpaque(t.ctx).takeUnretainedValue().receive(t.samples, Int(t.sample_count))
             return 0
-        }, me) == 0 else { airspyhf_close(device); throw RadioError.busy }
+        }, me) == 0
+        if !started { airspyhf_close(device); device = nil }
+        return started
+    }
+
+    /// Where it was tuned last, to go back there after an interruption.
+    private var hz: Double?
+
+    /// A loose plug or a tired hub can make the receiver vanish for half a second. That shouldn't end a satellite's pass.
+    private func reconnect() -> Bool {
+        if let device { airspyhf_stop(device); airspyhf_close(device) }
+        device = nil
+        let limit = Date(timeIntervalSinceNow: 8)
+        while Date() < limit {
+            Thread.sleep(forTimeInterval: 0.25)
+            guard Self.isConnected, open() else { continue }
+            if let hz { tune(hz) }
+            return true
+        }
+        return false
     }
 
     private func receive(_ p: UnsafeMutablePointer<airspyhf_complex_float_t>, _ n: Int) {
@@ -66,6 +89,7 @@ final class AirspySource: RadioSource {
 
     func tune(_ hz: Double) {
         guard Self.covers(hz) else { return }
+        self.hz = hz
         airspyhf_set_freq(device, UInt32(hz))
         // Measured: the level settles 28 ms after the call, including data already on its way.
         drop(seconds: 0.05)
@@ -73,15 +97,23 @@ final class AirspySource: RadioSource {
 
     private func drop(seconds: Double) {
         lock.lock(); re.removeAll(keepingCapacity: true); im.removeAll(keepingCapacity: true); lock.unlock()
-        for _ in 0..<Int(seconds * Rate.radio / Double(Rate.block)) { if read() == nil { return } }
+        for _ in 0..<Int(seconds * Rate.radio / Double(Rate.block)) { if take(within: 0.5) == nil { return } }
     }
 
     func read() -> IQ? {
+        if let x = take(within: 1) { return x }
+        guard lock.withLock({ alive }) else { return nil }
+        if reconnect(), let x = take(within: 2) { return x }
+        lock.withLock { alive = false }
+        return nil
+    }
+
+    private func take(within seconds: Double) -> IQ? {
         lock.lock()
         defer { lock.unlock() }
-        let limit = Date(timeIntervalSinceNow: 2)
+        let limit = Date(timeIntervalSinceNow: seconds)
         while re.count < Rate.block {
-            if !alive || !lock.wait(until: limit) { alive = false; return nil }
+            if !alive || !lock.wait(until: limit) { return nil }
         }
         let out = IQ(re: Array(re[..<Rate.block]), im: Array(im[..<Rate.block]))
         re.removeFirst(Rate.block); im.removeFirst(Rate.block)
@@ -120,6 +152,7 @@ final class DemoSource: RadioSource {
         .init(hz: 145_650_000, mode: .nfm, level: -66, tone: 600, every: 18, lasts: 9, speech: "Hello from the demo repeater. This conversation is made up by your Mac, over."),
         .init(hz: 156_800_000, mode: .nfm, level: -64, tone: 600, every: 31, lasts: 8, speech: "All ships, all ships. This is only a demonstration. There is no sea behind this message."),
         .init(hz: 145_725_000, mode: .nfm, level: -74, tone: 500),
+        .init(hz: 137_900_000, mode: .lrpt, level: -74, tone: 0, every: 420, lasts: 160),
     ]
     private var centre = 100e6
     private var clock = 0.0
@@ -130,6 +163,8 @@ final class DemoSource: RadioSource {
     private let realtime: Bool
     private var started = Date()
     private var delivered = 0.0
+
+    private let satellite = LRPTSender(quality: 45, scene: DemoWeather().point)
 
     init(realtime: Bool = true) { self.realtime = realtime }
 
@@ -143,6 +178,16 @@ final class DemoSource: RadioSource {
         .init(every: 17, level: -60, offset: 5_000) { Sensors.lacrosse(id: 201, channel: 1, temperature: 6.8 + 0.2 * sin($0 / 50), humidity: 71) },
     ]
     private static let lengths = sensors.map { $0.pulses(0).reduce(0) { $0 + $1.on + $1.off } * 1.2 / 1e6 }
+
+    private func addSatellite(_ x: inout IQ, _ level: Float, _ step: Double, _ phase: inout Double) {
+        let z = satellite.samples(x.count)
+        for i in 0..<x.count {
+            phase += step
+            let c = level * Float(cos(phase)), s = level * Float(sin(phase))
+            x.re[i] += z.re[i] * c - z.im[i] * s; x.im[i] += z.re[i] * s + z.im[i] * c
+        }
+        phase.formTruncatingRemainder(dividingBy: 2 * .pi)
+    }
 
     /// Adds the sensors' on-off bursts to what is received around 433.92 MHz.
     private func addSensors(_ x: inout IQ) {
@@ -171,6 +216,7 @@ final class DemoSource: RadioSource {
         for (k, s) in Self.stations.enumerated() where abs(s.hz - centre) < Rate.radio / 2 - 80_000 {
             let into = s.every > 0 ? clock.truncatingRemainder(dividingBy: s.every) : 0
             if into > s.lasts { continue }
+            if s.mode == .lrpt { addSatellite(&x, pow(10, s.level / 20), 2 * .pi * (s.hz - centre + 1_800) / Rate.radio, &phases[k]); continue }
             let data = s.data?.block(at: started.timeIntervalSince1970 + delivered)
             let speech = s.speech.isEmpty ? [] : DemoVoice.shared.sound(s.speech)
             let rds = Self.rds[k], keying = Self.keying[k]
@@ -293,6 +339,54 @@ enum DemoData: Equatable {
         let k = v / 156
         return (60 + 190 * k, 70 + 85 * k, 140 - 45 * k)
     }, rate: Rate.audio)
+}
+
+/// Weather for the demo's satellite: invented coasts under invented clouds.
+final class DemoWeather {
+    private var rows: [Int: [(land: Double, cloud: Double, relief: Double)]] = [:]
+
+    private func random(_ x: Int, _ y: Int) -> Double {
+        var h = UInt64(bitPattern: Int64(x &* 73_856_093 ^ y &* 19_349_663)) &* 0x9E37_79B9_7F4A_7C15
+        h = (h ^ h >> 31) &* 0xBF58_476D_1CE4_E5B9
+        return Double(h >> 40) / Double(1 << 24)
+    }
+    /// Smooth, random hills between 0 and 1.
+    private func hills(_ x: Double, _ y: Double, _ octaves: Int) -> Double {
+        var sum = 0.0, size = 0.5, x = x, y = y
+        for _ in 0..<octaves {
+            let i = x.rounded(.down), j = y.rounded(.down), u = x - i, v = y - j, a = u * u * (3 - 2 * u), b = v * v * (3 - 2 * v), m = Int(i), n = Int(j)
+            sum += size * ((random(m, n) * (1 - a) + random(m + 1, n) * a) * (1 - b) + (random(m, n + 1) * (1 - a) + random(m + 1, n + 1) * a) * b)
+            size /= 2; x = x * 2 + 17; y = y * 2 + 31
+        }
+        return sum
+    }
+    private func row(_ y: Int) -> [(land: Double, cloud: Double, relief: Double)] {
+        if let r = rows[y] { return r }
+        if rows.count > 64 { rows = [:] }
+        let v = Double(y)
+        let r = (0..<WeatherPicture.width).map { x -> (land: Double, cloud: Double, relief: Double) in
+            // Points at the edge of a line cover more ground.
+            let e = (Double(x) - 784) / 784, u = 1_400 * (0.55 * e + 0.45 * e * e * e)
+            let land = max(0, min(1, (hills(u / 520 + 40, v / 520 + 9, 6) - 0.5) * 40))
+            // A storm every 1,400 km, its arms wound up like a snail.
+            let cx = u - 330 * cos((v / 1_400).rounded() * 2.4), cy = v - (v / 1_400).rounded() * 1_400, d = hypot(cx, cy)
+            let arms = exp(-d / 420) * (0.55 + 0.45 * sin(2 * atan2(cy, cx) + 5 * log(d + 30))) * (d < 22 ? 0.2 : 1)
+            let fields = hills(u / 300 + 5, v / 190 + 70, 6)
+            return (land, max(0, min(1, (fields - 0.52) * 5 + arms * 1.5)), hills(u / 90 + 3, v / 90 + 55, 5))
+        }
+        rows[y] = r
+        return r
+    }
+    /// Brightness as the satellite would send it.
+    func point(_ channel: Int, _ x: Int, _ y: Int) -> UInt8 {
+        let p = row(y)[x]
+        func mix(_ sea: Double, _ flat: Double, _ cloud: Double) -> UInt8 { let land = flat + (p.relief - 0.48) * 70, g = sea + (land - sea) * p.land; return UInt8(max(0, min(255, g + (cloud - g) * p.cloud))) }
+        switch channel {
+        case 64: return mix(34, 62, 225)
+        case 65: return mix(16, 104, 220)
+        default: return mix(168, 196, 52)        // heat: clouds are cold
+        }
+    }
 }
 
 /// Lines for the demo, spoken by the Mac itself.

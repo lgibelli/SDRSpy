@@ -33,6 +33,7 @@ Names come from the band plan for Europe (ITU Region 1), so they say what a freq
 | Packet radio, APRS | Positions, weather, messages | On the air |
 | Aircraft text messages (ACARS) | The text, with aircraft and flight | Generated signals |
 | Pictures (SSTV) | The picture, line by line: Martin, Scottie, Robot and PD formats | Generated signals and files made by [PySSTV](https://github.com/dnet/pySSTV) |
+| Weather satellites (Meteor-M, LRPT) | Pictures of the Earth, daylight and infrared, as the satellite passes | Generated signals |
 | VOR navigation beacons | Your direction from the beacon | On the air. Whether the direction is right was checked with generated signals. |
 | Landing beams (ILS) | Which side of the runway line you are on | Generated signals |
 | DCF77 clock | Time and date | Generated signals |
@@ -43,7 +44,8 @@ Names come from the band plan for Europe (ITU Region 1), so they say what a freq
 
 - It can follow conversations only within 600 kHz at a time, so while it listens in one place it misses the others.
 - DAB blocks are shown on the map but can't be played, because they are wider than this receiver can hear at once. Amateur television is too wide for the same reason.
-- AIS, VDL2, weather satellite pictures and digital voice (DMR, D-STAR and others) are not decoded.
+- AIS, VDL2 and digital voice (DMR, D-STAR and others) are not decoded.
+- While a weather satellite passes, up to a quarter of an hour, nothing else is received. You can switch this off in Settings.
 
 ## Requirements
 

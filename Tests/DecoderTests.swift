@@ -141,6 +141,7 @@ final class DecoderTests: XCTestCase {
         XCTAssertEqual(kinds(131_725_000, .am), ["ACARS"])
         XCTAssertEqual(kinds(113_400_000, .am), ["Navigation"])
         XCTAssertEqual(kinds(77_500, .cw), ["TimeSignal"])
+        XCTAssertEqual(kinds(137_900_000, .lrpt), ["WeatherSatellite"])
         XCTAssertEqual(kinds(99_800_000, .wfm), [])
         XCTAssertEqual(kinds(124_350_000, .am), [])
     }

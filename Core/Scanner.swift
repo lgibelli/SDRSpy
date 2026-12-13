@@ -108,6 +108,7 @@ final class Scanner {
 
     /// About two minutes, most of them spent where people talk.
     private func oneRound() -> Bool {
+        guard satelliteLook() else { return false }
         if Date() > longWaveDue { longWaveDue = Date().addingTimeInterval(3_600); guard longWaveVisit() else { return false } }
         let chatter = currentPlan.isOn
         if lock.withLock({ prefersDigital }) {
@@ -115,9 +116,9 @@ final class Scanner {
             for _ in 0..<2 { guard digitalVisit() else { return false } }
         } else if chatter, !patrol(seconds: 45) { return false }
         for _ in 0..<24 where !interrupted { guard sweepNext() else { return false } }
-        guard digitalVisit() else { return false }
+        guard satelliteLook(), digitalVisit() else { return false }
         if chatter, !patrol(seconds: 45) { return false }
-        guard beaconVisit() else { return false }
+        guard satelliteLook(), beaconVisit(), satelliteLook() else { return false }
         return recordNext()
     }
 
@@ -202,6 +203,10 @@ final class Scanner {
         case .message(let m):
             s.text = [m.from, m.text].compactMap { $0 }.joined(separator: ": ")
             s.snr = max(s.snr, 10)
+        case .satellite(let t): s.text = t.text; s.snr = max(0, t.quality)
+        case .picture(let p) where s.mode == .lrpt:
+            guard p.progress >= 1 else { return }
+            s.text = p.note
         case .picture(let p): s.text = p.progress < 1 ? "Receiving a picture, \(p.mode), \(Int(p.progress * 100)) %" : "Sent a picture, \(p.mode)"
         case .guidance(.bearing(let degrees, _)): s.text = String(format: "You are %.0f° from this beacon", degrees); s.name = "VOR beacon"
         case .guidance(.landing(let side)): s.text = abs(side) < 0.1 ? "You are on the runway line" : "You are to the \(side < 0 ? "left" : "right") of the runway line"; s.name = "Landing beam (ILS)"
@@ -248,7 +253,7 @@ final class Scanner {
 
     // MARK: Recording visits
 
-    private func worthRecording(_ s: Signal) -> Bool { s.playable && !s.bare && Date().timeIntervalSince(s.lastSeen) < 1_800 }
+    private func worthRecording(_ s: Signal) -> Bool { s.playable && !s.bare && s.mode != .lrpt && Date().timeIntervalSince(s.lastSeen) < 1_800 }
 
     /// Goes to the window, among those with something to hear, that has waited longest.
     private func recordNext() -> Bool {
@@ -283,6 +288,57 @@ final class Scanner {
             // Unidentified hum is worth a look by the decoders, but not a recording of its own.
             if s.category != .other || s.station != nil { archive(sound, .visit, of: s, from: start) }
         }
+        return true
+    }
+
+    // MARK: Weather satellites
+
+    private var satelliteDue = Date.distantPast, satelliteRests: [Double: Date] = [:], wantsSatellites = true
+    private let wide = Spectrum(16_384)
+    func watchSatellites(_ on: Bool) { lock.withLock { wantsSatellites = on } }
+
+    /// Half a second every 40 s: is one of them above the horizon? They pass a few times a day, for ten minutes or so.
+    private func satelliteLook() -> Bool {
+        let now = Date()
+        guard now > satelliteDue, !interrupted, lock.withLock({ wantsSatellites }) else { return true }
+        satelliteDue = now.addingTimeInterval(40)
+        for hz in BandPlan.weatherSatellites where now > satelliteRests[hz] ?? .distantPast {
+            source.tune(hz + 150_000)
+            let d = Demodulator(mode: .lrpt, offset: -150_000)
+            var before: Double?
+            while true {
+                guard let x = collect(blocks: 22) else { return false }
+                _ = d.process(x)
+                let f = LRPTReceiver.find(d.baseband, wide)
+                guard f.strength > LRPTReceiver.present else { break }
+                // Seen twice at the same spot, it's no accident.
+                if let before, abs(before - f.offset) < 150 { return satelliteVisit(hz) }
+                if before != nil { break }
+                before = f.offset
+            }
+        }
+        return true
+    }
+
+    /// Stays until the satellite has set, and leaves with a picture.
+    private func satelliteVisit(_ hz: Double) -> Bool {
+        let began = Date(), centre = hz + 150_000, id = "\(Int((hz / 100).rounded()))-\(Mode.lrpt.rawValue)"
+        callbacks.activity(.decoding(hz, "a weather satellite"), nil)
+        source.tune(centre)
+        let s = signals[id] ?? Signal(id: id, hz: hz, mode: .lrpt, name: "Meteor weather satellite", band: "Weather satellites", category: .satellite, snr: 0, firstSeen: began, lastSeen: began)
+        let t = tap(s, centre), satellite = t.decoders.first as! WeatherSatellite
+        var tick = 0
+        while !interrupted, Date().timeIntervalSince(began) < 1_200 {
+            guard let x = source.read() else { return false }
+            _ = t.process(x, noise: 0)
+            tick += 1
+            if tick % 100 == 0 { mergeFinishedLoops(); publish() }
+            if satellite.quiet > 40 { break }
+        }
+        satellite.finish()
+        mergeFinishedLoops()
+        // Something that looks like a satellite but never gives a picture doesn't get every second look.
+        if satellite.lines == 0 { satelliteRests[hz] = Date().addingTimeInterval(120) }
         return true
     }
 
@@ -401,6 +457,7 @@ final class Scanner {
         let end = Date().addingTimeInterval(seconds)
         var turn = 0
         while Date() < end, !interrupted {
+            guard satelliteLook() else { return false }
             let plan = currentPlan, windows = plan.windows
             guard plan.isOn, !windows.isEmpty else { return true }
             // Every other look goes to a place where people talked within the last day.
@@ -573,6 +630,7 @@ final class Scanner {
         lock.withLock { targetChanged = false }
         // Keep the signal away from the centre, where receivers of this kind have a small blemish.
         var centre = hz + 100_000
+        if mode == .lrpt { centre = hz + 150_000 }
         if !AirspySource.covers(centre + 300_000) { centre = hz - 100_000 }
         callbacks.activity(.listening(hz), nil)
         source.tune(centre)

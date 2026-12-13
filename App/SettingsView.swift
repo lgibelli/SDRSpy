@@ -19,6 +19,10 @@ struct SettingsView: View {
                 }
                 Text("The receiver hears 0.6 MHz at a time. The fewer places you choose, the less it misses.").font(.callout).foregroundStyle(.secondary)
             }
+            Section("Weather satellites") {
+                Toggle("Receive their pictures when they pass", isOn: $model.watchesSatellites)
+                Text("It looks for them every 40 seconds. During a pass, up to a quarter of an hour, nothing else is received.").font(.callout).foregroundStyle(.secondary)
+            }
             Section("Sound") {
                 Picker("Noise filter", selection: $model.filtering) { ForEach(AppModel.Filtering.allCases) { Text($0.rawValue).tag($0) } }
                 Text("Automatic cleans up voices and leaves music, Morse code and data alone. Recordings are stored unfiltered, so you can switch it at any time.").font(.callout).foregroundStyle(.secondary)

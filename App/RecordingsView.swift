@@ -179,8 +179,6 @@ struct RecordingRow: View {
 private struct PictureThumbnail: View {
     let url: URL, opened: () -> Void
     var body: some View {
-        if let image = NSImage(contentsOf: url) {
-            Button { NSWorkspace.shared.open(url); opened() } label: { Image(nsImage: image).resizable().aspectRatio(contentMode: .fit) }.buttonStyle(.plain).help("Open the picture")
-        } else { Image(systemName: "photo") }
+        Button { NSWorkspace.shared.open(url); opened() } label: { Thumbnail(url: url) }.buttonStyle(.plain).help("Open the picture")
     }
 }

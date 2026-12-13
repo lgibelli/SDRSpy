@@ -43,6 +43,9 @@ final class AppModel {
     private(set) var channels: [Channel] = []
     var plan = ChatterPlan() { didSet { if plan != oldValue { UserDefaults.standard.set(try? JSONEncoder().encode(plan), forKey: "plan"); scanner?.follow(plan) } } }
     /// Days until recordings outside the library are deleted.
+    /// Nil means never asked, and that means yes.
+    var watchesSatellites = UserDefaults.standard.object(forKey: "satellites") as? Bool ?? true { didSet { UserDefaults.standard.set(watchesSatellites, forKey: "satellites"); scanner?.watchSatellites(watchesSatellites) } }
+    private(set) var satellite: (signal: String, state: WeatherSatellite.State, at: Date)?
     var keepDays = max(1, UserDefaults.standard.integer(forKey: "keepDays")) { didSet { UserDefaults.standard.set(keepDays, forKey: "keepDays"); store.days = keepDays; store.tidy() } }
     var filtering = Filtering(rawValue: UserDefaults.standard.string(forKey: "filtering") ?? "") ?? .automatic { didSet { UserDefaults.standard.set(filtering.rawValue, forKey: "filtering"); applyFilter() } }
     /// Off means: go on with the next recording. Loops of the last minute start with it on.
@@ -103,7 +106,7 @@ final class AppModel {
         for i in signals.indices where signals[i].category == .beacon && signals[i].station?.count == 1 { signals[i].station = nil }   // misread by an earlier version
         channels = demo ? [] : ((try? JSONDecoder().decode([Channel].self, from: Data(contentsOf: savedChannels))) ?? [])
         recordings = store.recordings
-        messages = []; picture = nil; guidance = [:]; clock = nil
+        messages = []; picture = nil; satellite = nil; guidance = [:]; clock = nil
         loops.removeAll(except: Set(signals.map(\.id)))
         hf.clear(); vhf.clear()
         sensors = []; strangers = []
@@ -127,6 +130,7 @@ final class AppModel {
             decoded: { s, d in main { self.received(d, from: s) } },
             channels: { c in main { self.channels = c } }))
         running = true
+        scanner?.watchSatellites(watchesSatellites)
         scanner?.start()
     }
 
@@ -283,11 +287,12 @@ final class AppModel {
         case .picture(let p):
             picture = (s.id, s.hz, p)
             if p.progress >= 1 {
-                store.add(Recording(id: p.id, kind: .picture, hz: s.hz, mode: s.mode, name: s.name.isEmpty ? "Picture" : s.name, band: s.band, category: s.category, start: Date(), seconds: 0, snr: s.snr, text: "Picture in \(p.mode) format"), picture: p)
+                store.add(Recording(id: p.id, kind: .picture, hz: s.hz, mode: s.mode, name: s.name.isEmpty ? "Picture" : s.name, band: s.band, category: s.category, start: Date(), seconds: 0, snr: s.snr, text: p.note ?? "Picture in \(p.mode) format"), picture: p)
             }
         case .guidance(let g): guidance[s.id] = g
         case .clock(let t): clock = (t, Date().timeIntervalSince(t))
         case .navy: break
+        case .satellite(let t): satellite = (s.id, t, Date())
         }
         if messages.count > 5_000 { messages.removeLast(messages.count - 5_000) }
     }

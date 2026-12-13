@@ -8,6 +8,8 @@ struct Picture: Equatable {
     var width: Int, height: Int
     var rgb: [UInt8]
     var progress: Double
+    /// What to say about it instead of how far it has come, where nobody knows how long it gets.
+    var note: String?
 }
 
 /// Slow-scan television: still pictures sent as a changing tone, 1500 Hz for black and 2300 Hz for white.
