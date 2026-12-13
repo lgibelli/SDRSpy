@@ -28,9 +28,7 @@ jobs:
           xcodebuild -project SDRSpy.xcodeproj -scheme SDRSpy -derivedDataPath build test | tee test.log | grep -E "error:|warning: unre|Test Case.*(passed|failed)|Executed|TEST"
       - name: Build the release version
         run: |
-          set -o pipefail
-          xcodebuild -project SDRSpy.xcodeproj -scheme SDRSpy -configuration Release -derivedDataPath build build | grep -E "error:|BUILD"
-          scripts/check-release.sh build/Build/Products/Release/SDRSpy.app
+          scripts/build.sh
           ditto -c -k --keepParent build/Build/Products/Release/SDRSpy.app SDRSpy.zip
       - uses: actions/upload-artifact@v7
         with:

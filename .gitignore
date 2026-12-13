@@ -12,3 +12,6 @@ xcuserdata/
 CLAUDE.md
 CLAUDE.local.md
 .claude/
+
+# Signing configuration of whoever makes releases
+release.env

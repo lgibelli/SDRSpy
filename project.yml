@@ -33,10 +33,10 @@ targets:
       - { path: LICENSE, buildPhase: resources }
       - { path: THIRD-PARTY.txt, buildPhase: resources }
     settings:
-      PRODUCT_BUNDLE_IDENTIFIER: local.bandatlas   # the first name; changing it would lose saved recordings
+      PRODUCT_BUNDLE_IDENTIFIER: it.salamacchine.sdrspy   # never change it: the saved recordings belong to it
       ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-      MARKETING_VERSION: "0.1"
-      CURRENT_PROJECT_VERSION: "1"
+      MARKETING_VERSION: "0.1.0"                          # the only place where the version is; docs/RELEASING.md
+      CURRENT_PROJECT_VERSION: "1"                        # releases make theirs from the version
       ENABLE_HARDENED_RUNTIME: YES
     entitlements:
       path: App/SDRSpy.entitlements
@@ -50,6 +50,7 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSApplicationCategoryType: public.app-category.utilities
+        ITSAppUsesNonExemptEncryption: false      # it encrypts nothing, so App Store Connect needn't ask
         NSHumanReadableCopyright: "Copyright 2026 The SDRSpy authors. Apache License 2.0."
   CoreTests:
     type: bundle.unit-test
@@ -58,7 +59,7 @@ targets:
     sources: [Tests, Core, USB]
     settings:
       GENERATE_INFOPLIST_FILE: YES
-      PRODUCT_BUNDLE_IDENTIFIER: local.bandatlas.tests
+      PRODUCT_BUNDLE_IDENTIFIER: it.salamacchine.sdrspy.tests
 schemes:
   SDRSpy:
     build: { targets: { SDRSpy: all, CoreTests: [test] } }
