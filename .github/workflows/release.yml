@@ -30,6 +30,8 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+# xcode-27 is GitHub's own image, a fresh machine for every job. Never run these jobs on a machine of your own that
+# pull requests can reach: the signing keys would be on it.
 env:
   DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
 
