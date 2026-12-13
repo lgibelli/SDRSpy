@@ -6,11 +6,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
-struct AtlasApp: App {
+struct SDRSpyApp: App {
     @NSApplicationDelegateAdaptor private var delegate: AppDelegate
     @State private var model = AppModel()
     var body: some Scene {
-        Window("Band Atlas", id: "main") {
+        Window("SDRSpy", id: "main") {
             ContentView().environment(model).frame(minWidth: 900, minHeight: 620)
         }
         .defaultSize(width: 1_280, height: 860)

@@ -1,6 +1,8 @@
-# Band Atlas: automatic Airspy HF+ scanner for Mac
+# SDRSpy: automatic Airspy HF+ scanner for Mac
 
-Band Atlas is a free, open-source SDR (software-defined radio) app for macOS. Plug in an Airspy HF+ and it scans everything the receiver can hear by itself, from long wave and short wave to VHF. It finds the signals, sorts them, records them and puts them on a map. Click one to listen. It is made for short wave listeners, radio amateurs and anyone curious about what is on the air.
+SDRSpy is a free, open-source SDR (software-defined radio) app for macOS. Plug in an Airspy HF+ and it scans everything the receiver can hear by itself, from long wave and short wave to VHF. It finds the signals, sorts them, records them and puts them on a map. Click one to listen. It is made for short wave listeners, radio amateurs and anyone curious about what is on the air.
+
+More at [sdrspy.com](https://sdrspy.com). SDRSpy is an independent project, not made or endorsed by Airspy.
 
 ![The map of signals, the list below it and the player at the bottom, running the built-in demo](docs/screenshot.png)
 
@@ -55,11 +57,11 @@ Only one program can use the receiver at a time, so close other radio apps first
 | Receiver | Works? |
 | --- | --- |
 | Airspy HF+ | Yes. The app was made with one. |
-| Airspy HF+ Discovery | It should, because it uses the same driver library, but nobody has tried it. [Tell us](https://github.com/lgibelli/BandAtlas/issues) if you do. |
+| Airspy HF+ Discovery | It should, because it uses the same driver library, but nobody has tried it. [Tell us](https://github.com/lgibelli/SDRSpy/issues) if you do. |
 | Airspy R2, Airspy Mini | No |
 | RTL-SDR dongles | No. On a Mac, use [SDR++](https://github.com/AlexandreRouma/SDRPlusPlus), [Gqrx](https://github.com/gqrx-sdr/gqrx) or [SDRangel](https://github.com/f4exb/sdrangel). |
 
-SDR++ and SDRangel also support the Airspy HF+. You tune them yourself, and they handle many more receivers. Band Atlas goes through the whole range on its own and lists what is on the air.
+SDR++ and SDRangel also support the Airspy HF+. You tune them yourself, and they handle many more receivers. SDRSpy goes through the whole range on its own and lists what is on the air.
 
 ## Ham radio bands
 
@@ -72,7 +74,7 @@ You need Xcode 27 and [XcodeGen](https://github.com/yonaskolb/XcodeGen).
 ```sh
 brew install xcodegen
 xcodegen generate
-open BandAtlas.xcodeproj
+open SDRSpy.xcodeproj
 ```
 
 Every push is tested and built by GitHub Actions. The app it produces is not notarised, so macOS will warn before opening it.
@@ -95,6 +97,6 @@ Sensors of the Nexus, Rubicson, Prologue, GT-WT-02, inFactory, LaCrosse TX141 (a
 
 ## Licence
 
-Band Atlas is under the [Apache License 2.0](LICENSE). It includes [libairspyhf](https://github.com/airspy/airspyhf) and [RNNoise](https://github.com/xiph/rnnoise), both under the BSD 3-Clause License, and the decoder of [ft8_lib](https://github.com/kgoba/ft8_lib), under the MIT License; see [THIRD-PARTY.txt](THIRD-PARTY.txt).
+SDRSpy is under the [Apache License 2.0](LICENSE). It includes [libairspyhf](https://github.com/airspy/airspyhf) and [RNNoise](https://github.com/xiph/rnnoise), both under the BSD 3-Clause License, and the decoder of [ft8_lib](https://github.com/kgoba/ft8_lib), under the MIT License; see [THIRD-PARTY.txt](THIRD-PARTY.txt).
 
-Band Atlas is not affiliated with Airspy. What you may listen to, record or share depends on the law where you are.
+What you may listen to, record or share depends on the law where you are.

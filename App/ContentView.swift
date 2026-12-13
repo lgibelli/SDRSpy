@@ -33,7 +33,7 @@ struct ContentView: View {
                     PlayerView()
                 }
             }
-            .navigationTitle("Band Atlas")
+            .navigationTitle("SDRSpy")
             .navigationSubtitle(status)
             .toolbar {
                 ToolbarItem {

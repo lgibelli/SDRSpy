@@ -1,10 +1,10 @@
-Band Atlas includes three libraries written by others:
+SDRSpy includes three libraries written by others:
 
   1. libairspyhf 1.6.8, https://github.com/airspy/airspyhf
   2. ft8_lib (its decoder, without the Fourier transform), https://github.com/kgoba/ft8_lib
   3. RNNoise (its small model), https://github.com/xiph/rnnoise
 
-They are covered by the notices below, not by the licence of Band Atlas.
+They are covered by the notices below, not by the licence of SDRSpy.
 
 ========================================================================
 1. libairspyhf

@@ -1,4 +1,4 @@
-name: BandAtlas
+name: SDRSpy
 options:
   deploymentTarget: { macOS: "27.0" }
   createIntermediateGroups: true
@@ -22,7 +22,7 @@ targetTemplates:
       - { path: Vendor/rnnoise/src, compilerFlags: [-w, -DUSE_WEIGHTS_FILE] }
       - { path: Vendor/rnnoise/weights.bin, buildPhase: resources }
 targets:
-  BandAtlas:
+  SDRSpy:
     type: application
     templates: [Libraries]
     platform: macOS
@@ -33,24 +33,24 @@ targets:
       - { path: LICENSE, buildPhase: resources }
       - { path: THIRD-PARTY.txt, buildPhase: resources }
     settings:
-      PRODUCT_BUNDLE_IDENTIFIER: local.bandatlas
+      PRODUCT_BUNDLE_IDENTIFIER: local.bandatlas   # the first name; changing it would lose saved recordings
       ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
       MARKETING_VERSION: "0.1"
       CURRENT_PROJECT_VERSION: "1"
       ENABLE_HARDENED_RUNTIME: YES
     entitlements:
-      path: App/BandAtlas.entitlements
+      path: App/SDRSpy.entitlements
       properties:
         com.apple.security.app-sandbox: true
         com.apple.security.device.usb: true
     info:
       path: App/Info.plist
       properties:
-        CFBundleDisplayName: Band Atlas
+        CFBundleDisplayName: SDRSpy
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSApplicationCategoryType: public.app-category.utilities
-        NSHumanReadableCopyright: "Copyright 2026 The Band Atlas authors. Apache License 2.0."
+        NSHumanReadableCopyright: "Copyright 2026 The SDRSpy authors. Apache License 2.0."
   CoreTests:
     type: bundle.unit-test
     templates: [Libraries]
@@ -60,6 +60,6 @@ targets:
       GENERATE_INFOPLIST_FILE: YES
       PRODUCT_BUNDLE_IDENTIFIER: local.bandatlas.tests
 schemes:
-  BandAtlas:
-    build: { targets: { BandAtlas: all, CoreTests: [test] } }
+  SDRSpy:
+    build: { targets: { SDRSpy: all, CoreTests: [test] } }
     test: { targets: [CoreTests] }

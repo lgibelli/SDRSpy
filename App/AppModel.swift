@@ -62,7 +62,7 @@ final class AppModel {
     private var scanner: Scanner?
     private var session = 0
     private var lastSave = Date()
-    private let home = URL.applicationSupportDirectory.appending(path: "BandAtlas")
+    private let home = URL.applicationSupportDirectory.appending(path: "BandAtlas")   // the app's first name, kept so that saved recordings are still found
     private var loops: LoopStore
     private var store: RecordingStore
     private var savedChannels: URL { home.appending(path: "channels.json") }

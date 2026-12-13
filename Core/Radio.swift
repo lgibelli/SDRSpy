@@ -18,7 +18,7 @@ enum RadioError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notFound: "No Airspy HF+ found. Plug it in, or try the demo."
-        case .busy: "Another program is using the Airspy. Quit it, and Band Atlas starts by itself."
+        case .busy: "Another program is using the Airspy. Quit it, and SDRSpy starts by itself."
         }
     }
 }
