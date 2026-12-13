@@ -1,0 +1,275 @@
+import Accelerate
+import Foundation
+
+/// Complex samples, real and imaginary parts kept apart because Accelerate prefers it.
+struct IQ {
+    var re: [Float]
+    var im: [Float]
+    var count: Int { re.count }
+    init(re: [Float] = [], im: [Float] = []) { self.re = re; self.im = im }
+}
+
+enum Rate {
+    static let radio = 768_000.0
+    static let audio = 48_000.0
+    /// 10 ms. Divisible by every decimation factor used below.
+    static let block = 7_680
+}
+
+func dB(_ power: Float) -> Float { 10 * log10(max(power, 1e-20)) }
+
+/// Windowed-sinc low-pass with unity gain at zero frequency.
+func lowpass(cutoff: Double, rate: Double, taps n: Int) -> [Float] {
+    let m = Double(n - 1) / 2, fc = cutoff / rate
+    var h = (0..<n).map { i -> Double in
+        let x = Double(i) - m
+        let sinc = x == 0 ? 2 * fc : sin(2 * .pi * fc * x) / (.pi * x)
+        let t = 2 * Double.pi * Double(i) / Double(n - 1)
+        return sinc * (0.42 - 0.5 * cos(t) + 0.08 * cos(2 * t))
+    }
+    let sum = h.reduce(0, +)
+    h = h.map { $0 / sum }
+    return h.map(Float.init)
+}
+
+/// Streaming FIR filter that can also lower the sample rate.
+final class FIR {
+    private let taps: [Float]
+    private let factor: Int
+    private var buffer: [Float]
+
+    init(_ taps: [Float], by factor: Int = 1) {
+        self.taps = taps
+        self.factor = factor
+        buffer = [Float](repeating: 0, count: taps.count - 1)
+    }
+
+    func callAsFunction(_ x: [Float]) -> [Float] {
+        precondition(x.count % factor == 0)
+        buffer.append(contentsOf: x)
+        let n = x.count / factor
+        var out = [Float](repeating: 0, count: n)
+        vDSP_desamp(buffer, factor, taps, &out, vDSP_Length(n), vDSP_Length(taps.count))
+        buffer.removeFirst(x.count)
+        return out
+    }
+}
+
+/// Shifts a signal down in frequency by `shift` Hz.
+final class Mixer {
+    private let step: Double
+    private var phase = 0.0
+
+    init(shift: Double, rate: Double) { step = shift / rate * 2 * .pi }
+
+    func callAsFunction(_ x: IQ) -> IQ {
+        let n = x.count
+        var angle = [Float](repeating: 0, count: n), s = angle, c = angle
+        var start = Float(phase), inc = Float(step), length = Int32(n)
+        vDSP_vramp(&start, &inc, &angle, 1, vDSP_Length(n))
+        vvsincosf(&s, &c, angle, &length)
+        phase = (phase + step * Double(n)).truncatingRemainder(dividingBy: 2 * .pi)
+        var out = IQ(re: angle, im: angle)
+        vDSP_vmma(x.re, 1, c, 1, x.im, 1, s, 1, &out.re, 1, vDSP_Length(n))
+        vDSP_vmmsb(x.im, 1, c, 1, x.re, 1, s, 1, &out.im, 1, vDSP_Length(n))
+        return out
+    }
+}
+
+/// Averaged power spectrum, lowest frequency first. A full-scale tone reads about 0 dB.
+final class Spectrum {
+    let size: Int
+    private let log2n: vDSP_Length
+    private let setup: FFTSetup
+    private let window: [Float]
+    private let scale: Float
+    /// Noise in one bin relative to noise in one bin's width (1.5 for a Hann window).
+    static let noiseBandwidth: Float = 1.5
+
+    init(_ size: Int = 4096) {
+        self.size = size
+        log2n = vDSP_Length(log2(Double(size)).rounded())
+        setup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))!
+        window = (0..<size).map { Float(0.5 - 0.5 * cos(2 * .pi * Double($0) / Double(size))) }
+        let sum = window.reduce(0, +)
+        scale = 1 / (sum * sum)
+    }
+    deinit { vDSP_destroy_fftsetup(setup) }
+
+    var binWidth: Double { Rate.radio / Double(size) }
+
+    func power(_ x: IQ) -> [Float] {
+        var total = [Float](repeating: 0, count: size), mag = total, re = total, im = total
+        var frames = 0
+        var start = 0
+        while start + size <= x.count {
+            x.re.withUnsafeBufferPointer { vDSP_vmul($0.baseAddress! + start, 1, window, 1, &re, 1, vDSP_Length(size)) }
+            x.im.withUnsafeBufferPointer { vDSP_vmul($0.baseAddress! + start, 1, window, 1, &im, 1, vDSP_Length(size)) }
+            re.withUnsafeMutableBufferPointer { r in
+                im.withUnsafeMutableBufferPointer { i in
+                    var split = DSPSplitComplex(realp: r.baseAddress!, imagp: i.baseAddress!)
+                    vDSP_fft_zip(setup, &split, 1, log2n, FFTDirection(FFT_FORWARD))
+                    vDSP_zvmags(&split, 1, &mag, 1, vDSP_Length(size))
+                }
+            }
+            vDSP.add(total, mag, result: &total)
+            frames += 1
+            start += size / 2
+        }
+        guard frames > 0 else { return total }
+        vDSP.multiply(scale / Float(frames), total, result: &total)
+        return Array(total[(size / 2)...] + total[..<(size / 2)])
+    }
+}
+
+enum Mode: String, Codable, CaseIterable {
+    case wfm, nfm, am, usb, lsb, cw, none
+
+    var title: String {
+        switch self {
+        case .wfm: "FM"
+        case .nfm: "Narrow FM"
+        case .am: "AM"
+        case .usb: "USB"
+        case .lsb: "LSB"
+        case .cw: "CW"
+        case .none: "Not playable"
+        }
+    }
+    /// Width of the part of the spectrum this mode occupies.
+    var width: Double {
+        switch self {
+        case .wfm: 150_000
+        case .nfm: 12_500
+        case .am: 9_000
+        case .usb, .lsb: 2_700
+        case .cw: 500
+        case .none: 0
+        }
+    }
+}
+
+/// Keeps speech at a steady loudness: quick to turn down, slow to turn up.
+private struct Leveler {
+    private var peak: Float = 0
+
+    mutating func apply(_ x: inout [Float]) {
+        let now = vDSP.maximumMagnitude(x)
+        peak = now > peak ? now : peak * 0.995 + now * 0.005
+        if peak > 1e-9 { vDSP.multiply(0.5 / peak, x, result: &x) }
+    }
+}
+
+/// Turns one signal inside the received window into 48 kHz audio.
+final class Demodulator {
+    let mode: Mode
+    /// In-channel power of the last block, linear, full scale = 1.
+    private(set) var power: Float = 0
+
+    private let mixer: Mixer
+    private let first: (FIR, FIR)
+    private let channel: (FIR, FIR)?
+    private let audio: FIR?
+    private let restore: Mixer?
+    private var lastRe: Float = 1, lastIm: Float = 0
+    private var carrier: Float = 0
+    private var memory: Float = 0
+    private var blocked: (x: Float, y: Float) = (0, 0)
+    private var leveler = Leveler()
+
+    /// `offset` is the signal's frequency relative to the centre of the window.
+    init(mode: Mode, offset: Double) {
+        self.mode = mode
+        func pair(_ taps: [Float], by n: Int = 1) -> (FIR, FIR) { (FIR(taps, by: n), FIR(taps, by: n)) }
+        let toAudio = lowpass(cutoff: 12_000, rate: Rate.radio, taps: 193)
+        switch mode {
+        case .wfm, .none:
+            mixer = Mixer(shift: offset, rate: Rate.radio)
+            first = pair(lowpass(cutoff: 95_000, rate: Rate.radio, taps: 65), by: 4)
+            channel = nil
+            audio = FIR(lowpass(cutoff: 15_000, rate: 192_000, taps: 97), by: 4)
+            restore = nil
+        case .nfm:
+            mixer = Mixer(shift: offset, rate: Rate.radio)
+            first = pair(toAudio, by: 16)
+            channel = pair(lowpass(cutoff: 6_500, rate: Rate.audio, taps: 65))
+            audio = FIR(lowpass(cutoff: 3_300, rate: Rate.audio, taps: 65))
+            restore = nil
+        case .am:
+            mixer = Mixer(shift: offset, rate: Rate.radio)
+            first = pair(toAudio, by: 16)
+            channel = pair(lowpass(cutoff: 4_500, rate: Rate.audio, taps: 97))
+            audio = nil
+            restore = nil
+        case .usb, .lsb:
+            // Centre the voice sideband on zero, cut away the rest, then put it back.
+            let middle = mode == .usb ? 1_500.0 : -1_500.0
+            mixer = Mixer(shift: offset + middle, rate: Rate.radio)
+            first = pair(toAudio, by: 16)
+            channel = pair(lowpass(cutoff: 1_300, rate: Rate.audio, taps: 257))
+            audio = nil
+            restore = Mixer(shift: -middle, rate: Rate.audio)
+        case .cw:
+            mixer = Mixer(shift: offset, rate: Rate.radio)
+            first = pair(toAudio, by: 16)
+            channel = pair(lowpass(cutoff: 250, rate: Rate.audio, taps: 513))
+            audio = nil
+            restore = Mixer(shift: -700, rate: Rate.audio)   // heard as a 700 Hz tone
+        }
+    }
+
+    func process(_ x: IQ) -> [Float] {
+        let mixed = mixer(x)
+        var z = IQ(re: first.0(mixed.re), im: first.1(mixed.im))
+        if let channel { z = IQ(re: channel.0(z.re), im: channel.1(z.im)) }
+        power = vDSP.meanSquare(z.re) + vDSP.meanSquare(z.im)
+        switch mode {
+        case .wfm, .none:
+            var y = audio!(discriminate(z, gain: Float(192_000 / (2 * Double.pi * 75_000))))
+            smooth(&y, seconds: 50e-6)   // European de-emphasis
+            return y
+        case .nfm:
+            var y = audio!(discriminate(z, gain: Float(Rate.audio / (2 * Double.pi * 3_500))))
+            blockLow(&y, below: 250)     // removes repeater access tones
+            return y
+        case .am:
+            var env = [Float](repeating: 0, count: z.count), n = Int32(z.count)
+            vDSP_vmma(z.re, 1, z.re, 1, z.im, 1, z.im, 1, &env, 1, vDSP_Length(z.count))
+            vvsqrtf(&env, env, &n)
+            let mean = vDSP.mean(env)
+            carrier = carrier == 0 ? mean : carrier * 0.95 + mean * 0.05
+            vDSP.multiply(0.6 / max(carrier, 1e-9), env, result: &env)
+            blockLow(&env, below: 100)
+            return vDSP.clip(env, to: -1...1)
+        case .usb, .lsb, .cw:
+            var y = restore!(z).re
+            leveler.apply(&y)
+            return y
+        }
+    }
+
+    private func discriminate(_ z: IQ, gain: Float) -> [Float] {
+        let n = z.count
+        let pr = [lastRe] + z.re.dropLast(), pi = [lastIm] + z.im.dropLast()
+        lastRe = z.re[n - 1]; lastIm = z.im[n - 1]
+        var up = [Float](repeating: 0, count: n), across = up, out = up, length = Int32(n)
+        vDSP_vmmsb(z.im, 1, pr, 1, z.re, 1, pi, 1, &up, 1, vDSP_Length(n))
+        vDSP_vmma(z.re, 1, pr, 1, z.im, 1, pi, 1, &across, 1, vDSP_Length(n))
+        vvatan2f(&out, up, across, &length)
+        return vDSP.multiply(gain, out)
+    }
+
+    private func smooth(_ y: inout [Float], seconds: Double) {
+        let a = Float(1 - exp(-1 / (Rate.audio * seconds)))
+        for i in y.indices { memory += a * (y[i] - memory); y[i] = memory }
+    }
+
+    private func blockLow(_ y: inout [Float], below hz: Double) {
+        let a = Float(exp(-2 * Double.pi * hz / Rate.audio))
+        for i in y.indices {
+            let out = a * (blocked.y + y[i] - blocked.x)
+            blocked = (y[i], out)
+            y[i] = out
+        }
+    }
+}

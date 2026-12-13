@@ -1,0 +1,339 @@
+import SwiftUI
+
+struct ContentView: View {
+    @Environment(AppModel.self) private var model
+    @State private var frequency = ""
+
+    var body: some View {
+        @Bindable var model = model
+        NavigationSplitView {
+            List(selection: $model.category) {
+                row(nil, "Everything", "dot.radiowaves.left.and.right")
+                Section("Kinds of signal") { ForEach(Category.allCases) { row($0, $0.title, $0.symbol) } }
+            }
+            .navigationSplitViewColumnWidth(min: 190, ideal: 210)
+        } detail: {
+            VStack(spacing: 0) {
+                if model.isDemo { notice("Demo. These stations are made up.", "Use my Airspy") { model.start() } }
+                if !model.running, !model.signals.isEmpty { notice(offReason, "Start") { model.start() } }
+                if !model.running, model.signals.isEmpty { welcome } else {
+                    MapView().frame(height: 210).padding([.horizontal, .top], 16)
+                    SignalList()
+                }
+                if model.current != nil { Divider(); PlayerView() }
+            }
+            .navigationTitle("Band Atlas")
+            .navigationSubtitle(status)
+            .toolbar {
+                ToolbarItem {
+                    TextField("Tune to MHz", text: $frequency).frame(width: 110).textFieldStyle(.roundedBorder)
+                        .onSubmit {
+                            if let mhz = Double(frequency.replacingOccurrences(of: ",", with: ".")) { model.listen(hz: mhz * 1e6); frequency = "" }
+                        }
+                        .help("Type a frequency between 0.06 and 31 or 60 and 260 MHz and press Return")
+                }
+                ToolbarItem {
+                    Button(model.running ? "Stop Receiver" : "Start Receiver", systemImage: model.running ? "stop.fill" : "play.fill") { model.toggleReceiver() }
+                        .help(model.running ? "Stop the receiver" : "Start the receiver")
+                }
+            }
+            .searchable(text: $model.query, prompt: "Name, band or frequency")
+        }
+    }
+
+    private func row(_ c: Category?, _ title: String, _ symbol: String) -> some View {
+        Label { Text(title) } icon: { Image(systemName: symbol).foregroundStyle(c?.color ?? .primary) }
+            .badge(model.count(c)).tag(c)
+    }
+
+    private var status: String {
+        switch model.activity {
+        case .sweeping(let hz):
+            if let p = model.firstSweep { return "First look around: \(Int(p * 100)) %, at \(String(format: "%.1f", hz / 1e6)) MHz" }
+            return "Looking for new signals at \(String(format: "%.1f", hz / 1e6)) MHz"
+        case .recording(let hz, let n): return "Recording \(n) \(n == 1 ? "signal" : "signals") near \(String(format: "%.1f", hz / 1e6)) MHz"
+        case .listening: return "Exploring waits while you listen live"
+        case .paused: return "Paused"
+        case .stopped: return "Receiver is off"
+        }
+    }
+
+    private var offReason: String {
+        if case .stopped(let why) = model.activity, !why.isEmpty { return why }
+        return "The receiver is off. Recordings still play."
+    }
+
+    private func notice(_ text: String, _ button: String, action: @escaping () -> Void) -> some View {
+        HStack { Image(systemName: "info.circle"); Text(text); Spacer(); Button(button, action: action) }
+            .padding(.horizontal, 16).padding(.vertical, 8).background(.yellow.opacity(0.25))
+    }
+
+    private var welcome: some View {
+        ContentUnavailableView {
+            Label("Plug in your Airspy HF+", systemImage: "antenna.radiowaves.left.and.right")
+        } description: {
+            if case .stopped(let why) = model.activity, !why.isEmpty { Text(why) }
+            Text("It starts by itself and needs about two minutes to look at everything it can receive.")
+        } actions: { Button("Try the demo") { model.start(demo: true) } }
+    }
+}
+
+/// The map: both halves of the receiver's range, with every known signal at its frequency.
+struct MapView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        VStack(spacing: 10) {
+            StripView(strip: model.hf, marks: [5, 10, 15, 20, 25, 30])
+            StripView(strip: model.vhf, marks: [80, 100, 120, 140, 160, 180, 200, 220, 240, 260])
+        }
+    }
+}
+
+private struct StripView: View {
+    @Environment(AppModel.self) private var model
+    let strip: Strip
+    let marks: [Double]
+    @State private var hover: CGPoint?
+
+    private var here: [Signal] {
+        model.signals.filter { strip.range.contains($0.hz) && (model.category == nil || $0.category == model.category) }
+    }
+    private func position(_ s: Signal, _ size: CGSize) -> CGPoint {
+        CGPoint(x: strip.fraction(s.hz) * size.width, y: height(s.snr, size))
+    }
+    private func height(_ level: Float, _ size: CGSize) -> Double {
+        let bottom = size.height - 20
+        return bottom - Double(max(0, min(60, level))) / 60 * (bottom - 8)
+    }
+    private func nearest(_ p: CGPoint, _ size: CGSize) -> Signal? {
+        here.map { ($0, hypot(position($0, size).x - p.x, (position($0, size).y - p.y) * 0.5)) }.filter { $0.1 < 18 }.min { $0.1 < $1.1 }?.0
+    }
+    private var receiver: Double? {
+        switch model.activity {
+        case .sweeping(let hz), .recording(let hz, _), .listening(let hz): strip.range.contains(hz) ? hz : nil
+        default: nil
+        }
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let size = geo.size, found = hover.flatMap { nearest($0, size) }
+            Canvas { g, size in draw(&g, size, found) }
+                .background(Color(nsColor: .textBackgroundColor), in: .rect(cornerRadius: 8))
+                .clipShape(.rect(cornerRadius: 8))
+                .contentShape(.rect)
+                .onContinuousHover { if case .active(let p) = $0 { hover = p } else { hover = nil } }
+                .onTapGesture { p in if let s = nearest(p, size) { model.listen(s) } }
+                .overlay(alignment: .topLeading) {
+                    if let s = found {
+                        let p = position(s, size)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(megahertz(s.hz)).fontWeight(.semibold)
+                            Text("\(s.name), \(Int(s.snr)) dB").foregroundStyle(.secondary)
+                        }
+                        .font(.callout).padding(6).background(.regularMaterial, in: .rect(cornerRadius: 6)).fixedSize()
+                        .offset(x: p.x > size.width - 220 ? p.x - 210 : p.x + 12, y: min(p.y, size.height - 62)).allowsHitTesting(false)
+                    }
+                }
+        }
+        .accessibilityElement()
+        .accessibilityLabel("Map of \(here.count) signals from \(Int(strip.range.lowerBound / 1e6)) to \(Int(strip.range.upperBound / 1e6)) megahertz. The list below has the same signals.")
+    }
+
+    private func draw(_ g: inout GraphicsContext, _ size: CGSize, _ found: Signal?) {
+        let bottom = size.height - 20
+        for b in BandPlan.bands where strip.range.contains(b.range.lowerBound) {
+            let x = strip.fraction(b.range.lowerBound) * size.width, w = max(1, strip.fraction(b.range.upperBound) * size.width - x)
+            let on = model.category == nil || model.category == b.category
+            g.fill(Path(CGRect(x: x, y: 0, width: w, height: bottom)), with: .color(b.category.color.opacity(on ? 0.09 : 0.02)))
+            g.fill(Path(CGRect(x: x, y: bottom, width: w, height: 3)), with: .color(b.category.color.opacity(on ? 0.9 : 0.2)))
+        }
+        for m in marks {
+            let x = strip.fraction(m * 1e6) * size.width
+            g.draw(Text(m == marks.last ? "\(Int(m)) MHz" : "\(Int(m))").font(.caption2).foregroundStyle(.secondary), at: CGPoint(x: x, y: size.height - 8),
+                   anchor: x > size.width - 30 ? .trailing : .center)
+        }
+        var area = Path()
+        area.move(to: CGPoint(x: 0, y: bottom))
+        for (i, v) in strip.levels.enumerated() { area.addLine(to: CGPoint(x: (Double(i) + 0.5) / Double(Strip.columns) * size.width, y: height(v, size))) }
+        area.addLine(to: CGPoint(x: size.width, y: bottom))
+        g.fill(area, with: .color(.primary.opacity(0.16)))
+        if let hz = receiver {
+            let x = strip.fraction(hz) * size.width
+            g.fill(Path(CGRect(x: x - 1, y: 0, width: 2, height: bottom)), with: .color(.primary.opacity(0.7)))
+        }
+        for s in here {
+            let p = position(s, size), big = s.id == found?.id || s.id == model.current?.id
+            let r = big ? 6.0 : 4.0, old = Date().timeIntervalSince(s.lastSeen) > 1_800
+            let dot = Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r))
+            g.stroke(dot, with: .color(Color(nsColor: .textBackgroundColor)), lineWidth: 3)
+            g.fill(dot, with: .color(s.category.color.opacity(old || s.bare ? 0.4 : 1)))
+        }
+    }
+}
+
+struct SignalList: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        let shown = model.shown
+        VStack(spacing: 0) {
+            HStack {
+                Text(shown.count == 1 ? "1 signal" : "\(shown.count) signals").foregroundStyle(.secondary)
+                Spacer()
+                Picker("Sort by", selection: $model.sort) { ForEach(AppModel.Sort.allCases, id: \.self) { Text($0.rawValue) } }.fixedSize()
+            }
+            .padding(.horizontal, 16).padding(.vertical, 8)
+            if shown.isEmpty {
+                ContentUnavailableView(model.firstSweep == nil ? "Nothing here right now" : "Still looking", systemImage: "waveform.slash",
+                                       description: Text(model.firstSweep == nil ? "Many signals come and go. The receiver keeps checking." : "Signals appear here as they are found."))
+            } else {
+                List(shown) { SignalRow(signal: $0).listRowInsets(.init(top: 0, leading: 8, bottom: 0, trailing: 8)) }
+                    .listStyle(.plain).scrollContentBackground(.hidden)
+            }
+        }
+    }
+}
+
+private struct SignalRow: View {
+    @Environment(AppModel.self) private var model
+    let signal: Signal
+    @State private var over = false
+
+    var body: some View {
+        let s = signal, active = model.current?.id == s.id
+        HStack(spacing: 12) {
+            Button { model.listen(s) } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: active && model.playing == .live ? "speaker.wave.2.fill" : s.category.symbol)
+                        .foregroundStyle(s.category.color).frame(width: 26)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(megahertz(s.hz)).font(.title3.weight(.semibold)).monospacedDigit()
+                        Text(s.bare ? "\(s.name): carrier only, probably interference" : s.playable ? (s.mode == .wfm ? s.name : "\(s.name), \(s.mode.title)") : "\(s.name), too wide for this receiver to play")
+                            .font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer(minLength: 8)
+                    Text("\(Int(s.snr)) dB").monospacedDigit().frame(width: 52, alignment: .trailing).help("Strength above the noise")
+                    Text(ago(s.lastSeen)).foregroundStyle(.secondary).frame(width: 92, alignment: .trailing)
+                }
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain).disabled(!s.playable || !model.running)
+            .accessibilityLabel("Listen live to \(megahertz(s.hz)), \(s.name), \(Int(s.snr)) dB, heard \(ago(s.lastSeen))")
+            .help(s.playable ? "Listen live" : "DAB blocks are 1.5 MHz wide; this receiver hears 0.77 MHz at once")
+            Group {
+                if let loop = s.loop {
+                    Button { model.playLoop(s) } label: {
+                        Label("\(Int(loop.seconds)) s", systemImage: active && model.playing == .loop ? "repeat.circle.fill" : "repeat").monospacedDigit()
+                    }
+                    .help("Replay the last \(Int(loop.seconds)) seconds heard, recorded \(ago(loop.recorded))")
+                    .accessibilityLabel("Replay \(Int(loop.seconds)) seconds of \(megahertz(s.hz))")
+                } else { Text(s.playable && !s.bare ? "No recording yet" : "").font(.caption).foregroundStyle(.tertiary) }
+            }
+            .frame(width: 104, alignment: .trailing)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .background(active ? AnyShapeStyle(s.category.color.opacity(0.16)) : over ? AnyShapeStyle(.primary.opacity(0.05)) : AnyShapeStyle(.clear), in: .rect(cornerRadius: 8))
+        .opacity(Date().timeIntervalSince(s.lastSeen) > 1_800 ? 0.6 : 1)
+        .onHover { over = $0 }
+    }
+}
+
+func ago(_ d: Date) -> String {
+    let s = Int(Date().timeIntervalSince(d))
+    return s < 5 ? "now" : s < 60 ? "\(s) s ago" : s < 3_600 ? "\(s / 60) min ago" : s < 86_400 ? "\(s / 3_600) h ago" : "\(s / 86_400) d ago"
+}
+
+struct PlayerView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        if let s = model.current {
+            HStack(spacing: 18) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(megahertz(s.hz)).font(.largeTitle.weight(.semibold)).monospacedDigit()
+                    Text(s.name).foregroundStyle(.secondary)
+                    Text(state(s)).font(.callout)
+                    if model.playing == .live {
+                        HStack {
+                            Picker("Mode", selection: Binding(get: { s.mode }, set: { model.listen(hz: s.hz, mode: $0) })) {
+                                ForEach(Mode.allCases.filter { $0 != .none }, id: \.self) { Text($0.title) }
+                            }
+                            .labelsHidden().fixedSize()
+                            let step = s.mode == .wfm ? 50_000.0 : s.mode == .usb || s.mode == .lsb || s.mode == .cw ? 50 : 1_000
+                            Button("Lower", systemImage: "minus") { model.listen(hz: s.hz - step, mode: s.mode) }.help("Tune down")
+                            Button("Higher", systemImage: "plus") { model.listen(hz: s.hz + step, mode: s.mode) }.help("Tune up")
+                        }
+                        .labelStyle(.iconOnly)
+                    }
+                }
+                .frame(width: 270, alignment: .leading)
+                if model.playing == .live { WaterfallView(signal: s) } else { LoopView() }
+                VStack(alignment: .trailing, spacing: 10) {
+                    Picker("Play", selection: Binding(get: { model.playing ?? .live }, set: { $0 == .live ? model.listen(s) : model.playLoop(s) })) {
+                        Text("Live").tag(AppModel.Playing.live)
+                        Text("Last minute").tag(AppModel.Playing.loop)
+                    }
+                    .pickerStyle(.segmented).labelsHidden().fixedSize().disabled(s.loop == nil)
+                    HStack { Image(systemName: "speaker.wave.2"); Slider(value: $model.volume, in: 0...1).frame(width: 120) }.accessibilityLabel("Volume")
+                    HStack {
+                        if s.loop != nil, s.id != "manual" { ShareLink(item: model.loopFile(s)) { Label("Share", systemImage: "square.and.arrow.up") } }
+                        Button("Stop", systemImage: "stop.fill") { model.stopPlaying() }
+                    }
+                }
+            }
+            .padding(16).frame(height: 170).background(.bar)
+        }
+    }
+
+    private func state(_ s: Signal) -> String {
+        if model.playing == .loop, let l = s.loop { return "Replaying \(Int(l.seconds)) s, recorded \(ago(l.recorded))" }
+        let strength = "\(Int(max(0, model.level.snr))) dB above the noise"
+        if !model.level.open, s.mode == .nfm || s.mode == .am { return "Quiet now. You’ll hear the next transmission." }
+        return "Live, \(strength)"
+    }
+}
+
+private struct LoopView: View {
+    @Environment(AppModel.self) private var model
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 0.1)) { _ in
+            VStack(spacing: 10) {
+                Image(systemName: "repeat").font(.system(size: 34)).foregroundStyle(.secondary)
+                ProgressView(value: min(1, model.loopProgress)).frame(maxWidth: 420)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+private struct WaterfallView: View {
+    @Environment(AppModel.self) private var model
+    let signal: Signal
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = model.waterfall, scale = geo.size.width / Waterfall.span
+            let middle = geo.size.width / 2 + (signal.hz - w.centre) * scale
+            let width = max(3, signal.mode.width * scale), shift = signal.mode == .usb ? width / 2 : signal.mode == .lsb ? -width / 2 : 0
+            ZStack(alignment: .topLeading) {
+                Color(red: 0.04, green: 0.086, blue: 0.133)
+                if let image = w.image {
+                    Image(decorative: image, scale: 1).resizable()
+                    Rectangle().stroke(.white, lineWidth: 1.5).frame(width: width + 4, height: geo.size.height).offset(x: middle + shift - width / 2 - 2)
+                }
+            }
+            .clipShape(.rect(cornerRadius: 8)).contentShape(.rect)
+            .onTapGesture { p in
+                let hz = w.centre + (p.x - geo.size.width / 2) / scale
+                let near = model.signals.filter { $0.playable }.min { abs($0.hz - hz) < abs($1.hz - hz) }
+                if let near, abs(near.hz - hz) < 12 / scale { model.listen(near) } else { model.listen(hz: (hz / 100).rounded() * 100) }
+            }
+            .help("Click a bright streak to hear it")
+        }
+        .accessibilityLabel("Waterfall of the signals around \(megahertz(signal.hz))")
+    }
+}

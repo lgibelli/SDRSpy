@@ -1,0 +1,115 @@
+import XCTest
+
+final class CoreTests: XCTestCase {
+    private func listen(_ hz: Double, _ mode: Mode, centre: Double, seconds: Double = 1) -> (audio: [Float], rate: Double) {
+        let radio = DemoSource(realtime: false)
+        radio.tune(centre)
+        let d = Demodulator(mode: mode, offset: hz - centre)
+        var out: [Float] = []
+        for _ in 0..<Int(seconds * 100) { out += d.process(radio.read()!) }
+        return (Array(out.dropFirst(9_600)), Rate.audio)
+    }
+
+    /// Strength of the tone, including the sidebands its 3 Hz pulsing creates, relative to everything else, dB.
+    /// Over exactly one second all of these are orthogonal, so a clean receiver scores high.
+    private func purity(_ x: [Float], _ hz: Double) -> Float {
+        let total = x.reduce(0.0) { $0 + Double($1 * $1) } / Double(x.count)
+        var wanted = 0.0
+        for f in [hz - 3, hz, hz + 3] {
+            var c = 0.0, s = 0.0
+            for (i, v) in x.enumerated() {
+                let a = 2 * Double.pi * f * Double(i) / Rate.audio
+                c += Double(v) * cos(a); s += Double(v) * sin(a)
+            }
+            wanted += 2 * (c * c + s * s) / Double(x.count * x.count)
+        }
+        return dB(Float(wanted / max(total - wanted, 1e-12)))
+    }
+
+    func testEveryModeRecoversItsTone() {
+        for (hz, mode, centre, tone) in [(99_800_000.0, Mode.wfm, 99_900_000.0, 659.0), (999_000, .am, 1_100_000, 440),
+                                         (145_725_000, .nfm, 145_800_000, 500), (14_250_000, .usb, 14_350_000, 800),
+                                         (7_125_000, .lsb, 7_025_000, 900)] {
+            let x = listen(hz, mode, centre: centre, seconds: 1.2).audio
+            XCTAssertEqual(x.count, 48_000)
+            let p = purity(x, tone)
+            print("purity \(mode.title): \(p) dB")
+            XCTAssertGreaterThan(p, 20, mode.title)
+        }
+    }
+
+    func testWrongSidebandIsRejected() {
+        let right = listen(14_250_000, .usb, centre: 14_350_000), wrong = Demodulator(mode: .lsb, offset: -100_000)
+        let radio = DemoSource(realtime: false)
+        radio.tune(14_350_000)
+        var power: Float = 0
+        for _ in 0..<30 { _ = wrong.process(radio.read()!); power = wrong.power }
+        XCTAssertFalse(right.audio.isEmpty)
+        XCTAssertLessThan(dB(power), -100)   // the signal itself is at -68 dB
+    }
+
+    private func detect(_ centre: Double) -> [Detection] {
+        let radio = DemoSource(realtime: false)
+        radio.tune(centre)
+        var x = IQ()
+        for _ in 0..<20 { let b = radio.read()!; x.re += b.re; x.im += b.im }
+        return Detector(spectrum: Spectrum().power(x), centre: centre).find()
+    }
+
+    func testDetectorFindsEachStationOnceAtItsFrequency() {
+        for s in DemoSource.stations {
+            let centre = Scanner.windows.min { abs($0 - s.hz) < abs($1 - s.hz) }!
+            let near = detect(centre).filter { abs($0.hz - s.hz) < (s.mode == .wfm ? 60_000 : 3_000) }
+            XCTAssertEqual(near.count, 1, "\(s.hz): \(near.map(\.hz))")
+            XCTAssertEqual(near.first?.hz ?? 0, s.hz, accuracy: s.mode == .usb || s.mode == .lsb ? 2_000 : 1, "\(s.hz)")
+        }
+    }
+
+    func testEmptySpectrumHasNoSignals() {
+        for centre in Scanner.windows.filter({ w in DemoSource.stations.allSatisfy { abs($0.hz - w) > 600_000 } }).prefix(80) {
+            XCTAssertEqual(detect(centre).map(\.hz), [], "false signal near \(centre)")
+        }
+    }
+
+    /// Spectrum of a window with DAB blocks 25 dB above the noise.
+    private func dab(_ present: Set<String>, centre: Double) -> [Float] {
+        (0..<4096).map { i in
+            let hz = centre + Double(i - 2048) * Rate.radio / 4096
+            let on = BandPlan.dabBlocks.contains { present.contains($0.name) && abs($0.hz - hz) < 768_000 }
+            return (on ? 3e-8 : 1e-10) * .random(in: 0.8...1.2)
+        }
+    }
+
+    func testDabBlocksAreFoundByTheirGaps() {
+        let on: Set<String> = ["5A", "7B", "7C", "11A", "12C"]
+        var found = Set<String>()
+        for c in Scanner.windows where (174e6...230e6).contains(c) {
+            found.formUnion(Detector(spectrum: dab(on, centre: c), centre: c).find().map { $0.name.replacingOccurrences(of: "DAB block ", with: "") })
+        }
+        XCTAssertEqual(found, on)
+        // A raised but even noise floor is not DAB.
+        let flat = [Float](repeating: 3e-8, count: 4096)
+        XCTAssertTrue(Detector(spectrum: flat, centre: 200_100_000).find().isEmpty)
+    }
+
+    func testWindowsCoverEverythingTheAirspyCanHear() {
+        for w in Scanner.windows { XCTAssertTrue(AirspySource.covers(w - 300_000) && AirspySource.covers(w + 300_000), "\(w)") }
+        for hz in stride(from: 100_000.0, to: 30_600_000, by: 50_000) { XCTAssertTrue(Scanner.windows.contains { abs($0 - hz) <= 300_000 }, "\(hz)") }
+        for hz in stride(from: 60_000_000.0, to: 259_600_000, by: 100_000) { XCTAssertTrue(Scanner.windows.contains { abs($0 - hz) <= 300_000 }, "\(hz)") }
+    }
+
+    func testLoopKeepsTheLastMinuteAndIsPlayable() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = LoopStore(folder: folder)
+        var lengths: [Double] = []
+        let done = expectation(description: "encoded")
+        done.expectedFulfillmentCount = 2
+        for _ in 0..<2 {
+            store.append([Int16](repeating: 1_000, count: Int(LoopStore.rate * 45)), to: "x") { lengths.append($0); done.fulfill() }
+        }
+        wait(for: [done], timeout: 20)
+        XCTAssertEqual(lengths, [45, 60])
+        XCTAssertGreaterThan(try Data(contentsOf: store.audio("x")).count, 5_000)
+    }
+}

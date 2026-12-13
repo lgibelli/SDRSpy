@@ -1,0 +1,158 @@
+import Foundation
+
+enum Category: String, Codable, CaseIterable, Identifiable {
+    case radio, ham, digital, aircraft, satellite, beacon, other
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .radio: "Radio stations"
+        case .ham: "Ham radio"
+        case .digital: "FT8 and digital"
+        case .aircraft: "Aircraft"
+        case .satellite: "Satellites"
+        case .beacon: "Beacons and time"
+        case .other: "Everything else"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .radio: "radio"
+        case .ham: "person.wave.2"
+        case .digital: "waveform"
+        case .aircraft: "airplane"
+        case .satellite: "globe.europe.africa"
+        case .beacon: "light.beacon.max"
+        case .other: "questionmark.circle"
+        }
+    }
+}
+
+struct Band {
+    let range: ClosedRange<Double>
+    let name: String
+    let category: Category
+    let mode: Mode
+    /// Channel spacing in Hz, counted from `origin`. Zero means signals can sit anywhere.
+    var raster = 0.0
+    var origin = 0.0
+}
+
+/// European (ITU Region 1) allocations. This says what is *usually* there, not what was identified.
+enum BandPlan {
+    static let bands: [Band] = [
+        b(0.06, 0.1485, "Below long wave", .other, .cw),
+        b(0.1485, 0.2835, "Long wave", .radio, .am, 9_000),
+        b(0.2835, 0.472, "Navigation beacon band", .beacon, .cw),
+        b(0.472, 0.479, "630 m ham band", .ham, .cw),
+        b(0.479, 0.5265, "Navigation beacon band", .beacon, .cw),
+        b(0.5265, 1.6065, "Medium wave", .radio, .am, 9_000),
+        b(1.81, 2.0, "160 m ham band", .ham, .lsb),
+        b(2.3, 2.495, "120 m broadcast", .radio, .am, 5_000),
+        b(2.85, 3.155, "HF aircraft", .aircraft, .usb),
+        b(3.2, 3.4, "90 m broadcast", .radio, .am, 5_000),
+        b(3.4, 3.5, "HF aircraft", .aircraft, .usb),
+        b(3.5, 3.8, "80 m ham band", .ham, .lsb),
+        b(3.9, 4.0, "75 m broadcast", .radio, .am, 5_000),
+        b(4.65, 4.75, "HF aircraft", .aircraft, .usb),
+        b(4.75, 5.06, "60 m broadcast", .radio, .am, 5_000),
+        b(5.3515, 5.3665, "60 m ham band", .ham, .usb),
+        b(5.48, 5.73, "HF aircraft", .aircraft, .usb),
+        b(5.9, 6.2, "49 m broadcast", .radio, .am, 5_000),
+        b(6.525, 6.765, "HF aircraft", .aircraft, .usb),
+        b(7.0, 7.2, "40 m ham band", .ham, .lsb),
+        b(7.2, 7.45, "41 m broadcast", .radio, .am, 5_000),
+        b(8.815, 9.04, "HF aircraft", .aircraft, .usb),
+        b(9.4, 9.9, "31 m broadcast", .radio, .am, 5_000),
+        b(10.005, 10.1, "HF aircraft", .aircraft, .usb),
+        b(10.1, 10.15, "30 m ham band", .ham, .cw),
+        b(11.175, 11.4, "HF aircraft", .aircraft, .usb),
+        b(11.6, 12.1, "25 m broadcast", .radio, .am, 5_000),
+        b(13.2, 13.36, "HF aircraft", .aircraft, .usb),
+        b(13.57, 13.87, "22 m broadcast", .radio, .am, 5_000),
+        b(14.0, 14.35, "20 m ham band", .ham, .usb),
+        b(15.1, 15.83, "19 m broadcast", .radio, .am, 5_000),
+        b(17.48, 17.9, "16 m broadcast", .radio, .am, 5_000),
+        b(17.9, 18.03, "HF aircraft", .aircraft, .usb),
+        b(18.068, 18.168, "17 m ham band", .ham, .usb),
+        b(18.9, 19.02, "15 m broadcast", .radio, .am, 5_000),
+        b(21.0, 21.45, "15 m ham band", .ham, .usb),
+        b(21.45, 21.85, "13 m broadcast", .radio, .am, 5_000),
+        b(24.89, 24.99, "12 m ham band", .ham, .usb),
+        b(25.67, 26.1, "11 m broadcast", .radio, .am, 5_000),
+        b(26.96, 27.41, "CB radio", .other, .nfm, 10_000, 5_000),
+        b(28.0, 29.2, "10 m ham band", .ham, .usb),
+        b(29.2, 29.7, "10 m ham band, FM", .ham, .nfm, 10_000),
+        b(70.0, 70.5, "4 m ham band", .ham, .nfm, 12_500),
+        b(87.5, 108.0, "FM radio", .radio, .wfm, 100_000),
+        b(108.0, 117.975, "Aircraft navigation", .beacon, .am, 50_000),
+        b(117.975, 137.0, "Airband", .aircraft, .am, 25_000 / 3),
+        b(137.0, 138.0, "Weather satellites", .satellite, .nfm),
+        b(138.0, 144.0, "VHF services", .other, .nfm, 12_500),
+        b(144.0, 144.15, "2 m ham band, CW", .ham, .cw),
+        b(144.15, 144.4, "2 m ham band, SSB", .ham, .usb),
+        b(144.4, 144.49, "2 m beacons", .beacon, .cw),
+        b(144.49, 145.59, "2 m ham band, FM", .ham, .nfm, 12_500),
+        b(145.59, 145.794, "2 m repeaters", .ham, .nfm, 12_500),
+        b(145.794, 146.0, "2 m satellites", .satellite, .nfm, 12_500),
+        b(146.0, 156.0, "VHF services", .other, .nfm, 12_500),
+        b(156.0, 162.05, "Marine VHF", .other, .nfm, 25_000),
+        b(162.05, 174.0, "VHF services", .other, .nfm, 12_500),
+        b(174.0, 230.0, "DAB digital radio", .radio, .none),
+        b(230.0, 260.0, "Military airband", .aircraft, .am, 25_000),
+    ]
+
+    private static func b(_ lo: Double, _ hi: Double, _ name: String, _ c: Category, _ m: Mode,
+                          _ raster: Double = 0, _ origin: Double = 0) -> Band {
+        Band(range: (lo * 1e6)...(hi * 1e6), name: name, category: c, mode: m, raster: raster, origin: origin)
+    }
+
+    static func band(at hz: Double) -> Band? { bands.first { $0.range.contains(hz) } }
+
+    struct Landmark { let hz: Double; let name: String; let category: Category; let mode: Mode; var width = 400.0 }
+
+    private static func ft8(_ mhz: Double...) -> [Landmark] {
+        mhz.map { Landmark(hz: $0 * 1e6, name: "FT8", category: .digital, mode: .usb, width: 3_000) }
+    }
+
+    /// Frequencies with one well-known use.
+    static let landmarks: [Landmark] =
+        ft8(1.840, 3.573, 5.357, 7.074, 10.136, 14.074, 18.100, 21.074, 24.915, 28.074, 144.174) + [
+            .init(hz: 77_500, name: "DCF77 time signal", category: .beacon, mode: .cw),
+            .init(hz: 4_996_000, name: "RWM time signal, Moscow", category: .beacon, mode: .cw),
+            .init(hz: 5_000_000, name: "Standard time and frequency", category: .beacon, mode: .am),
+            .init(hz: 9_996_000, name: "RWM time signal, Moscow", category: .beacon, mode: .cw),
+            .init(hz: 10_000_000, name: "Standard time and frequency", category: .beacon, mode: .am),
+            .init(hz: 14_996_000, name: "RWM time signal, Moscow", category: .beacon, mode: .cw),
+            .init(hz: 15_000_000, name: "Standard time and frequency", category: .beacon, mode: .am),
+            .init(hz: 14_100_000, name: "International beacon project", category: .beacon, mode: .cw),
+            .init(hz: 18_110_000, name: "International beacon project", category: .beacon, mode: .cw),
+            .init(hz: 21_150_000, name: "International beacon project", category: .beacon, mode: .cw),
+            .init(hz: 24_930_000, name: "International beacon project", category: .beacon, mode: .cw),
+            .init(hz: 28_200_000, name: "International beacon project", category: .beacon, mode: .cw),
+            .init(hz: 121_500_000, name: "Aircraft emergency", category: .aircraft, mode: .am, width: 3_000),
+            .init(hz: 131_525_000, name: "Aircraft text messages (ACARS)", category: .aircraft, mode: .am, width: 3_000),
+            .init(hz: 131_725_000, name: "Aircraft text messages (ACARS)", category: .aircraft, mode: .am, width: 3_000),
+            .init(hz: 136_975_000, name: "Aircraft data link (VDL2)", category: .aircraft, mode: .am, width: 6_000),
+            .init(hz: 144_800_000, name: "APRS position reports", category: .digital, mode: .nfm, width: 3_000),
+            .init(hz: 145_500_000, name: "2 m FM calling", category: .ham, mode: .nfm, width: 3_000),
+            .init(hz: 145_800_000, name: "Space station downlink", category: .satellite, mode: .nfm, width: 4_000),
+            .init(hz: 156_800_000, name: "Marine channel 16", category: .other, mode: .nfm, width: 3_000),
+            .init(hz: 161_975_000, name: "Ship positions (AIS)", category: .other, mode: .nfm, width: 3_000),
+            .init(hz: 162_025_000, name: "Ship positions (AIS)", category: .other, mode: .nfm, width: 3_000),
+        ]
+
+    static func landmark(near hz: Double) -> Landmark? {
+        landmarks.first { $0.mode == .usb ? (hz >= $0.hz - 100 && hz <= $0.hz + $0.width) : abs(hz - $0.hz) <= $0.width }
+    }
+
+    /// DAB blocks are 1.5 MHz wide: visible in the sweep, but too wide for this receiver to decode.
+    static let dabBlocks: [(name: String, hz: Double)] = {
+        var out: [(String, Double)] = []
+        for (row, first) in [(5, 174.928), (6, 181.936), (7, 188.928), (8, 195.936), (9, 202.928), (10, 209.936), (11, 216.928), (12, 223.936)] {
+            for (i, letter) in ["A", "B", "C", "D"].enumerated() {
+                out.append(("\(row)\(letter)", (first + Double(i) * 1.712) * 1e6))
+            }
+        }
+        return out
+    }()
+}

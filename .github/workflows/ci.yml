@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v7
+      - name: Generate the Xcode project
+        run: brew install xcodegen && xcodegen generate
+      - name: Test
+        run: |
+          set -o pipefail
+          xcodebuild -project BandAtlas.xcodeproj -scheme BandAtlas -derivedDataPath build test | tee test.log | grep -E "error:|warning: unre|Test Case.*(passed|failed)|Executed|TEST"
+      - name: Build the release version
+        run: |
+          set -o pipefail
+          xcodebuild -project BandAtlas.xcodeproj -scheme BandAtlas -configuration Release -derivedDataPath build build | grep -E "error:|BUILD"
+          scripts/check-release.sh build/Build/Products/Release/BandAtlas.app
+          ditto -c -k --keepParent build/Build/Products/Release/BandAtlas.app BandAtlas.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: BandAtlas
+          path: BandAtlas.zip
+          retention-days: 14
+          if-no-files-found: error

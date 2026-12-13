@@ -1,0 +1,56 @@
+name: BandAtlas
+options:
+  deploymentTarget: { macOS: "27.0" }
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    SWIFT_OPTIMIZATION_LEVEL: "-O"          # signal processing is unusably slow unoptimised
+    GCC_OPTIMIZATION_LEVEL: "2"
+    SWIFT_OBJC_BRIDGING_HEADER: USB/Bridging.h
+    HEADER_SEARCH_PATHS: $(SRCROOT)/Vendor/airspyhf/include
+    LIBRARY_SEARCH_PATHS: $(SRCROOT)/Vendor/airspyhf
+    OTHER_LDFLAGS: [-lairspyhf, -framework, IOKit]
+    ARCHS: arm64
+    CODE_SIGN_IDENTITY: "-"
+  configs:
+    Release: { CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO }   # no debugger access in release builds
+targets:
+  BandAtlas:
+    type: application
+    platform: macOS
+    sources:
+      - App
+      - Core
+      - USB
+      - { path: LICENSE, buildPhase: resources }
+      - { path: THIRD-PARTY.txt, buildPhase: resources }
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: local.bandatlas
+      MARKETING_VERSION: "0.1"
+      CURRENT_PROJECT_VERSION: "1"
+      ENABLE_HARDENED_RUNTIME: YES
+    entitlements:
+      path: App/BandAtlas.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.device.usb: true
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Band Atlas
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSApplicationCategoryType: public.app-category.utilities
+        NSHumanReadableCopyright: "Copyright 2026 The Band Atlas authors. Apache License 2.0."
+  CoreTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [Tests, Core, USB]
+    settings:
+      GENERATE_INFOPLIST_FILE: YES
+      PRODUCT_BUNDLE_IDENTIFIER: local.bandatlas.tests
+schemes:
+  BandAtlas:
+    build: { targets: { BandAtlas: all, CoreTests: [test] } }
+    test: { targets: [CoreTests] }

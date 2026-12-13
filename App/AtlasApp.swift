@@ -1,0 +1,40 @@
+import SwiftUI
+
+@main
+struct AtlasApp: App {
+    @State private var model = AppModel()
+    var body: some Scene {
+        Window("Band Atlas", id: "main") {
+            ContentView().environment(model).frame(minWidth: 900, minHeight: 620)
+        }
+        .defaultSize(width: 1_200, height: 800)
+        .commands {
+            CommandMenu("Receiver") {
+                Button(model.running ? "Stop Receiver" : "Start Receiver") { model.toggleReceiver() }.keyboardShortcut("r")
+                Button(model.paused ? "Resume Exploring" : "Pause Exploring") { model.togglePause() }.disabled(!model.running)
+                Button("Stop Playing") { model.stopPlaying() }.keyboardShortcut(".").disabled(model.playing == nil)
+                Divider()
+                Button("Open Demo") { model.start(demo: true) }
+            }
+        }
+    }
+}
+
+extension Category {
+    /// Colour-blind-checked palette; every use also carries an icon or a name.
+    var color: Color {
+        switch self {
+        case .radio: pair(0x257DE0, 0x338CED)
+        case .ham: pair(0xF47230, 0xE76624)
+        case .aircraft: pair(0x00B894, 0x00A888)
+        case .digital: pair(0x6A4CE2, 0x9887EF)
+        case .satellite: pair(0xEE7FAC, 0xE24D8B)
+        case .beacon: pair(0x008A17, 0x0AAC23)
+        case .other: pair(0x7A848B, 0x8E999F)
+        }
+    }
+    private func pair(_ light: Int, _ dark: Int) -> Color {
+        func ns(_ v: Int) -> NSColor { NSColor(srgbRed: Double(v >> 16) / 255, green: Double(v >> 8 & 255) / 255, blue: Double(v & 255) / 255, alpha: 1) }
+        return Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? ns(dark) : ns(light) })
+    }
+}
