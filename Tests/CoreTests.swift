@@ -169,6 +169,16 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(s.station, "Radio X")
     }
 
+    func testInterferenceIsForgottenSoonerThanStations() {
+        func patience(times: Int, station: String? = nil) -> Double {
+            var s = Signal(id: "x", hz: 1e6, mode: .am, name: "", band: "", category: .other, snr: 20, firstSeen: Date(), lastSeen: Date())
+            s.times = times; s.station = station
+            return Scanner.patience(s)
+        }
+        XCTAssertLessThan(patience(times: 1), patience(times: 10))
+        XCTAssertLessThan(patience(times: 10), patience(times: 1, station: "Radio X"))
+    }
+
     private func detect(_ centre: Double) -> [Detection] {
         let radio = DemoSource(realtime: false)
         radio.tune(centre)

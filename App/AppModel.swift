@@ -102,7 +102,7 @@ final class AppModel {
         store = RecordingStore(folder: place)
         store.days = keepDays
         signals = demo ? [] : ((try? JSONDecoder().decode([Signal].self, from: Data(contentsOf: savedSignals))) ?? [])
-            .filter { Date().timeIntervalSince($0.lastSeen) < 7 * 86_400 }
+            .filter { Date().timeIntervalSince($0.lastSeen) < Scanner.patience($0) }
         for i in signals.indices where signals[i].category == .beacon && signals[i].station?.count == 1 { signals[i].station = nil }   // misread by an earlier version
         channels = demo ? [] : ((try? JSONDecoder().decode([Channel].self, from: Data(contentsOf: savedChannels))) ?? [])
         recordings = store.recordings

@@ -108,6 +108,7 @@ final class Scanner {
 
     /// About two minutes, most of them spent where people talk.
     private func oneRound() -> Bool {
+        tidy()
         guard satelliteLook() else { return false }
         if Date() > longWaveDue { longWaveDue = Date().addingTimeInterval(3_600); guard longWaveVisit() else { return false } }
         let chatter = currentPlan.isOn
@@ -173,6 +174,22 @@ final class Scanner {
     }
 
     private func publish() { callbacks.signals(Array(signals.values)) }
+
+    /// How long a signal stays in the list after it was last there. Interference turns up somewhere else all the
+    /// time, and every signal has a minute of sound on disk.
+    static func patience(_ s: Signal) -> Double {
+        if s.station != nil || s.category == .satellite { return 7 * 86_400 }
+        return s.times <= 2 && s.text == nil ? 3 * 3_600 : 86_400
+    }
+    private var tidyDue = Date.distantPast
+    private func tidy() {
+        let now = Date()
+        guard now > tidyDue else { return }
+        tidyDue = now.addingTimeInterval(600)
+        let before = signals.count
+        signals = signals.filter { now.timeIntervalSince($0.value.lastSeen) < Self.patience($0.value) }
+        if signals.count < before { loops.removeAll(except: Set(signals.keys)) }
+    }
 
     private func mergeFinishedLoops() {
         let (loops, news) = lock.withLock { defer { finished = []; inbox = [] }; return (finished, inbox) }
