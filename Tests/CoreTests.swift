@@ -203,6 +203,16 @@ final class CoreTests: XCTestCase {
         }
     }
 
+    /// The beginning and the end of a transmission click. At every moment of a slot there is one signal or none.
+    func testClicksOfDigitalStationsAreNotStations() {
+        let hz = 14_074_000.0, centre = Scanner.windows.min { abs($0 - hz) < abs($1 - hz) }!, radio = DemoSource(realtime: false)
+        radio.tune(centre)
+        for _ in 0..<160 {      // two slots
+            XCTAssertLessThanOrEqual(detect(centre, radio).filter { abs($0.hz - hz) < 3_000 }.count, 1)
+            _ = radio.read()    // so that the looks fall on ever other moments
+        }
+    }
+
     /// Its 120 kHz of even noise must not be taken for a row of voice channels. The scanner looks for it in another way.
     func testSatelliteIsNotTakenForOtherSignals() {
         let hz = BandPlan.weatherSatellites.max()!

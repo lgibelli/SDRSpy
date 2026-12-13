@@ -193,7 +193,9 @@ struct Detector {
             }
             out.append(d)
         }
-        return out
+        // A voice or data signal that starts or stops abruptly spills over, far weaker than itself. Morse stations
+        // do sit this close together.
+        return out.filter { d in !out.contains { $0.mode != .cw && $0.snr > d.snr + 20 && abs($0.hz - d.hz) < 1_500 } }
     }
 
     /// DAB fills 1.536 MHz evenly, so its level alone looks like a raised noise floor. What gives a
